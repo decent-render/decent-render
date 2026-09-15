@@ -1,102 +1,203 @@
 {
-  "contractVersion": 1,
-  "description": "Canonical fixtures for the runner↔supervisor stdout contract v1: NDJSON lines on the runner's stdout. Emitted by @decent-render/runner-core (src/index.ts, writeEvent); parsed by crates/supervisor-core/src/runner.rs (RunnerEvent, internally tagged on `type`). @decent-render/runner-core validates emitted events against runnerEventSchema and asserts every case here (src/__tests__/runner-stdout-conformance.test.ts); supervisor-core parses the SAME file in runner_stdout_fixtures_round_trip (runner.rs tests). The `accept` list is what both sides agree on today; the `reject` list is the negative contract — every entry MUST fail to parse on BOTH sides, so a schema that silently loosens (progress 1.5, a done without its output size, unknown types) is caught here.",
-  "accept": [
-    {
-      "name": "progress 0 (render start)",
-      "wire": { "type": "progress", "progress": 0 }
-    },
-    {
-      "name": "progress 0.5 (mid-render)",
-      "wire": { "type": "progress", "progress": 0.5 }
-    },
-    {
-      "name": "progress 1 (final)",
-      "wire": { "type": "progress", "progress": 1 }
-    },
-    {
-      "name": "progress with accrued measurements (elapsedMs + framesSoFar, F2)",
-      "wire": { "type": "progress", "progress": 0.35, "elapsedMs": 8453, "framesSoFar": 105 }
-    },
-    {
-      "name": "progress with elapsedMs only (framesSoFar optional too)",
-      "wire": { "type": "progress", "progress": 0.1, "elapsedMs": 2117 }
-    },
-    {
-      "name": "heartbeat (liveness, no payload)",
-      "wire": { "type": "heartbeat" }
-    },
-    {
-      "name": "done (envelope size + full inner metrics)",
-      "wire": {
-        "type": "done",
-        "outputSizeInBytes": 1234567,
-        "wallTimeMs": 48123,
-        "metrics": {
-          "wallMs": 48123,
-          "frames": 900,
-          "outputSizeInBytes": 1234567
-        }
-      }
-    },
-    {
-      "name": "done (legacy runner without inner metrics)",
-      "wire": {
-        "type": "done",
-        "outputSizeInBytes": 2048,
-        "wallTimeMs": 912
-      }
-    },
-    {
-      "name": "error (message)",
-      "wire": { "type": "error", "message": "Render timed out: no progress for 120s" }
-    }
-  ],
-  "reject": [
-    {
-      "name": "unknown event type",
-      "wire": { "type": "crash", "exitCode": 3 },
-      "reason": "progress, heartbeat, done, error are the whole contract; an unknown type is some foreign process writing to stdout"
-    },
-    {
-      "name": "progress out of range (1.5)",
-      "wire": { "type": "progress", "progress": 1.5 },
-      "reason": "progress is a fraction in [0, 1] on both sides — protocol v2's jobProgress carries the identical bound, and dispatch would refuse to persist 1.5 anyway"
-    },
-    {
-      "name": "progress negative (-0.1)",
-      "wire": { "type": "progress", "progress": -0.1 },
-      "reason": "progress is a fraction in [0, 1]."
-    },
-    {
-      "name": "progress with negative elapsedMs",
-      "wire": { "type": "progress", "progress": 0.4, "elapsedMs": -3 },
-      "reason": "elapsedMs is a duration in ms since render start; a negative value is a runner bug and must not travel the wire — dispatch would price a negative accrual off it"
-    },
-    {
-      "name": "progress with non-integer framesSoFar (2.5)",
-      "wire": { "type": "progress", "progress": 0.4, "framesSoFar": 2.5 },
-      "reason": "framesSoFar is a frame COUNT; a fractional frame count is a runner bug, not a value to round downstream"
-    },
-    {
-      "name": "progress with string framesSoFar",
-      "wire": { "type": "progress", "progress": 0.4, "framesSoFar": "120" },
-      "reason": "framesSoFar is an integer count; a string (even a numeric one) must fail to parse rather than coerce — the same no-silent-coercion rule as every other numeric field"
-    },
-    {
-      "name": "done missing outputSizeInBytes",
-      "wire": { "type": "done", "wallTimeMs": 100 },
-      "reason": "the done envelope always carries the output size; the supervisor stamps it onto the metrics dispatch persists"
-    },
-    {
-      "name": "error missing message",
-      "wire": { "type": "error" },
-      "reason": "an error without a message cannot be surfaced to the operator"
-    },
-    {
-      "name": "non-object line (renderer chatter)",
-      "wire": "chatter via console.log",
-      "reason": "stdout is NDJSON; a bare string is renderer chatter. The supervisor tolerates it AT RUNTIME (warn + continue) so chatter cannot kill a job, but it is not a contract event and the schema must reject it"
-    }
-  ]
+	"contractVersion": 1,
+	"description": "Canonical fixtures for the runner↔supervisor stdout contract v1: NDJSON lines on the runner's stdout. Emitted by @decent-render/runner-core (src/index.ts, writeEvent); parsed by crates/supervisor-core/src/runner.rs (RunnerEvent, internally tagged on `type`). @decent-render/runner-core validates emitted events against runnerEventSchema and asserts every case here (src/__tests__/runner-stdout-conformance.test.ts); supervisor-core parses the SAME file in runner_stdout_fixtures_round_trip (runner.rs tests). The `accept` list is what both sides agree on today; the `reject` list is the negative contract — every entry MUST fail to parse on BOTH sides, so a schema that silently loosens (progress 1.5, a done without its output size, unknown types) is caught here.",
+	"accept": [
+		{
+			"name": "progress 0 (render start)",
+			"wire": {
+				"type": "progress",
+				"progress": 0
+			}
+		},
+		{
+			"name": "progress 0.5 (mid-render)",
+			"wire": {
+				"type": "progress",
+				"progress": 0.5
+			}
+		},
+		{
+			"name": "progress 1 (final)",
+			"wire": {
+				"type": "progress",
+				"progress": 1
+			}
+		},
+		{
+			"name": "progress with accrued measurements (elapsedMs + framesSoFar, F2)",
+			"wire": {
+				"type": "progress",
+				"progress": 0.35,
+				"elapsedMs": 8453,
+				"framesSoFar": 105
+			}
+		},
+		{
+			"name": "progress with elapsedMs only (framesSoFar optional too)",
+			"wire": {
+				"type": "progress",
+				"progress": 0.1,
+				"elapsedMs": 2117
+			}
+		},
+		{
+			"name": "heartbeat (liveness, no payload)",
+			"wire": {
+				"type": "heartbeat"
+			}
+		},
+		{
+			"name": "done (envelope size + full inner metrics)",
+			"wire": {
+				"type": "done",
+				"outputSizeInBytes": 1234567,
+				"wallTimeMs": 48123,
+				"metrics": {
+					"wallMs": 48123,
+					"frames": 900,
+					"outputSizeInBytes": 1234567
+				}
+			}
+		},
+		{
+			"name": "done (legacy runner without inner metrics)",
+			"wire": {
+				"type": "done",
+				"outputSizeInBytes": 2048,
+				"wallTimeMs": 912
+			}
+		},
+		{
+			"name": "error (message)",
+			"wire": {
+				"type": "error",
+				"message": "Render timed out: no progress for 120s"
+			}
+		},
+		{
+			"name": "uploaded receipt (post-upload, pre-exit)",
+			"wire": {
+				"type": "uploaded",
+				"jobId": "job-render-1",
+				"attempt": 1,
+				"outputKey": "renders/job-render-1/attempt-1/still-f0.png",
+				"sizeInBytes": 48138
+			}
+		},
+		{
+			"name": "uploaded receipt for a retry attempt",
+			"wire": {
+				"type": "uploaded",
+				"jobId": "job-render-1",
+				"attempt": 3,
+				"outputKey": "renders/job-render-1/attempt-3/out.mp4",
+				"sizeInBytes": 0
+			}
+		}
+	],
+	"reject": [
+		{
+			"name": "unknown event type",
+			"wire": {
+				"type": "crash",
+				"exitCode": 3
+			},
+			"reason": "progress, heartbeat, uploaded, done, error are the whole contract; an unknown type is some foreign process writing to stdout"
+		},
+		{
+			"name": "progress out of range (1.5)",
+			"wire": {
+				"type": "progress",
+				"progress": 1.5
+			},
+			"reason": "progress is a fraction in [0, 1] on both sides — protocol v2's jobProgress carries the identical bound, and dispatch would refuse to persist 1.5 anyway"
+		},
+		{
+			"name": "progress negative (-0.1)",
+			"wire": {
+				"type": "progress",
+				"progress": -0.1
+			},
+			"reason": "progress is a fraction in [0, 1]."
+		},
+		{
+			"name": "progress with negative elapsedMs",
+			"wire": {
+				"type": "progress",
+				"progress": 0.4,
+				"elapsedMs": -3
+			},
+			"reason": "elapsedMs is a duration in ms since render start; a negative value is a runner bug and must not travel the wire — dispatch would price a negative accrual off it"
+		},
+		{
+			"name": "progress with non-integer framesSoFar (2.5)",
+			"wire": {
+				"type": "progress",
+				"progress": 0.4,
+				"framesSoFar": 2.5
+			},
+			"reason": "framesSoFar is a frame COUNT; a fractional frame count is a runner bug, not a value to round downstream"
+		},
+		{
+			"name": "progress with string framesSoFar",
+			"wire": {
+				"type": "progress",
+				"progress": 0.4,
+				"framesSoFar": "120"
+			},
+			"reason": "framesSoFar is an integer count; a string (even a numeric one) must fail to parse rather than coerce — the same no-silent-coercion rule as every other numeric field"
+		},
+		{
+			"name": "done missing outputSizeInBytes",
+			"wire": {
+				"type": "done",
+				"wallTimeMs": 100
+			},
+			"reason": "the done envelope always carries the output size; the supervisor stamps it onto the metrics dispatch persists"
+		},
+		{
+			"name": "error missing message",
+			"wire": {
+				"type": "error"
+			},
+			"reason": "an error without a message cannot be surfaced to the operator"
+		},
+		{
+			"name": "non-object line (renderer chatter)",
+			"wire": "chatter via console.log",
+			"reason": "stdout is NDJSON; a bare string is renderer chatter. The supervisor tolerates it AT RUNTIME (warn + continue) so chatter cannot kill a job, but it is not a contract event and the schema must reject it"
+		},
+		{
+			"name": "uploaded without attempt",
+			"wire": {
+				"type": "uploaded",
+				"jobId": "job-render-1",
+				"outputKey": "renders/x.png",
+				"sizeInBytes": 1
+			},
+			"reason": "the receipt MUST bind an attempt; without it a previous attempt's upload could complete a retry."
+		},
+		{
+			"name": "uploaded with attempt 0",
+			"wire": {
+				"type": "uploaded",
+				"jobId": "job-render-1",
+				"attempt": 0,
+				"outputKey": "renders/x.png",
+				"sizeInBytes": 1
+			},
+			"reason": "attempts are 1-based in the assignment; 0 cannot match any assignment and must not be treated as a receipt."
+		},
+		{
+			"name": "uploaded with empty outputKey",
+			"wire": {
+				"type": "uploaded",
+				"jobId": "job-render-1",
+				"attempt": 1,
+				"outputKey": "",
+				"sizeInBytes": 1
+			},
+			"reason": "an empty key cannot be compared with the assignment's output_key, so it can never satisfy the binding."
+		}
+	]
 }

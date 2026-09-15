@@ -79,8 +79,12 @@ describe('stdout/stderr protocol discipline', () => {
 
 		expect(result.status).toBe(0);
 		const frames = parseFrames(result.stdout.split('\n').filter((line) => line.startsWith('{')).join('\n'));
-		// Progress is throttled to 5% steps, then a single done frame.
-		expect(frames.map((f) => f.type)).toEqual(['progress', 'progress', 'progress', 'progress', 'done']);
+		// Progress is throttled to 5% steps, then the post-upload receipt, then
+		// a single done frame. The receipt rides BEFORE done deliberately: it is
+		// emitted the instant the artifact is durable, so a crash during
+		// teardown cannot destroy a completed render.
+		expect(frames.map((f) => f.type)).toEqual(['progress', 'progress', 'progress', 'progress', 'uploaded', 'done']);
+		expect(frames.at(-2)).toMatchObject({type: 'uploaded', sizeInBytes: expect.any(Number)});
 		expect(frames.slice(0, 4).map((f) => f.progress)).toEqual([0.1, 0.3, 0.6, 1]);
 		expect(frames.at(-1)).toEqual({
 			type: 'done',
