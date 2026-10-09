@@ -4011,3 +4011,38 @@ fn a2_a_malformed_frame_carrying_delivery_never_logs_it() {
     }
     assert!(leaks.is_empty(), "{}", leaks.join("\n"));
 }
+
+#[test]
+fn a2_a_parseable_invalid_frame_never_logs_a_nested_delivery() {
+    // The F3 re-review case: valid JSON that is not a ServerMessage, with
+    // delivery nested below the top level, in both spellings of the key.
+    let malformed = [
+        format!(
+            r#"{{"type":"not-a-server-message","metadata":{{"delivery":{{"envVariables":{{"DRIFFS_COMPONENT_DELIVERY":"{DELIVERY_SECRET}"}}}}}}}}"#
+        ),
+        format!(
+            r#"{{"type":"not-a-server-message","metadata":{{"deliv\u0065ry":{{"envVariables":{{"DRIFFS_COMPONENT_DELIVERY":"{DELIVERY_SECRET}"}}}}}}}}"#
+        ),
+        format!(
+            r#"{{"type":"not-a-server-message","list":[{{"x":{{"delivery":"{DELIVERY_SECRET}"}}}}]}}"#
+        ),
+    ];
+    let mut leaks = Vec::new();
+    for text in &malformed {
+        assert!(
+            text.contains(DELIVERY_SECRET),
+            "the probe carries the grant"
+        );
+        let out = log_of_failed_parse(text);
+        assert!(
+            out.contains("unparseable frame from server") && out.contains("not-a-server-message"),
+            "the log line ran, frame still logged, for {text}: {out}"
+        );
+        if out.contains(DELIVERY_SECRET) {
+            leaks.push(format!(
+                "nested-delivery log leaked a grant for {text}: {out}"
+            ));
+        }
+    }
+    assert!(leaks.is_empty(), "{}", leaks.join("\n"));
+}

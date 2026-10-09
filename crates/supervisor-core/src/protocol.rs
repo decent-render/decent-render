@@ -420,22 +420,16 @@ impl std::fmt::Debug for JobDelivery {
     }
 }
 
-/// A raw server frame, made safe for a log line: a parseable frame has its
-/// `delivery` replaced by a marker; an unparseable one is cut at the first
+/// A raw server frame, made safe for a log line. Every `delivery` key at
+/// ANY depth of a parseable frame has its value replaced by a marker (the
+/// parse decodes escaped spellings such as `"deliv\u0065ry"`, so the walk
+/// sees the real key); an unparseable frame is cut at the first
 /// `"delivery"` key or the first `\u` escape, whichever comes first (it may
-/// be a truncated jobAssign still carrying grants, and a key spelled
-/// `"deliv\u0065ry"` decodes to `delivery` without matching the literal).
+/// be a truncated jobAssign still carrying grants).
 /// Every site that logs whole frame text goes through this.
 pub fn redact_frame_for_log(text: &str) -> String {
     if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(text) {
-        if let Some(obj) = value.as_object_mut() {
-            if obj.contains_key("delivery") {
-                obj.insert(
-                    "delivery".into(),
-                    serde_json::Value::String("<redacted>".into()),
-                );
-            }
-        }
+        redact_delivery_keys(&mut value);
         return value.to_string();
     }
     let cut = [text.find("\"delivery\""), text.find("\\u")]
@@ -445,6 +439,23 @@ pub fn redact_frame_for_log(text: &str) -> String {
     match cut {
         Some(at) => format!("{}<redacted>", &text[..at]),
         None => text.to_string(),
+    }
+}
+
+/// Replace the value of every `delivery` key, at any depth, with a marker.
+fn redact_delivery_keys(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(obj) => {
+            for (key, child) in obj.iter_mut() {
+                if key == "delivery" {
+                    *child = serde_json::Value::String("<redacted>".into());
+                } else {
+                    redact_delivery_keys(child);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(redact_delivery_keys),
+        _ => {}
     }
 }
 
