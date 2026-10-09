@@ -392,6 +392,54 @@ pub struct JobAssignMessage {
     /// See [`StillDirective`] for the contract and the parse-time bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub still: Option<StillDirective>,
+    /// PER-ATTEMPT DELIVERY (driffs SDK-A2) — optional; see [`JobDelivery`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<JobDelivery>,
+}
+
+/// The tenant's per-attempt delivery grants for this job's custom
+/// components (driffs SDK-A2): env variables the runner passes to Remotion.
+/// Secret-bearing — handed to the runner on stdin only, never persisted,
+/// never logged. `Debug` is hand-written: it prints how many variables the
+/// job carries, never a name's value, so no `{:?}` of a jobAssign (or of a
+/// [`ServerMessage`]) can leak a grant.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobDelivery {
+    pub env_variables: std::collections::BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for JobDelivery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JobDelivery")
+            .field(
+                "env_variables",
+                &format_args!("<{} redacted>", self.env_variables.len()),
+            )
+            .finish()
+    }
+}
+
+/// A raw server frame, made safe for a log line: a parseable frame has its
+/// `delivery` replaced by a marker; an unparseable one is cut at the first
+/// `"delivery"` key (it may be a truncated jobAssign still carrying grants).
+/// Every site that logs whole frame text goes through this.
+pub fn redact_frame_for_log(text: &str) -> String {
+    if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(text) {
+        if let Some(obj) = value.as_object_mut() {
+            if obj.contains_key("delivery") {
+                obj.insert(
+                    "delivery".into(),
+                    serde_json::Value::String("<redacted>".into()),
+                );
+            }
+        }
+        return value.to_string();
+    }
+    match text.find("\"delivery\"") {
+        Some(at) => format!("{}<redacted>", &text[..at]),
+        None => text.to_string(),
+    }
 }
 
 /// Derive-only mirror of [`JobAssignMessage`] used to deserialize without the
@@ -425,6 +473,8 @@ struct JobAssignMessageUnchecked {
     pub purge_after: PurgeAfter,
     #[serde(default)]
     pub still: Option<StillDirective>,
+    #[serde(default)]
+    pub delivery: Option<JobDelivery>,
 }
 
 impl TryFrom<JobAssignMessageUnchecked> for JobAssignMessage {
@@ -463,6 +513,7 @@ impl TryFrom<JobAssignMessageUnchecked> for JobAssignMessage {
             output_key: u.output_key,
             purge_after: u.purge_after,
             still: u.still,
+            delivery: u.delivery,
         })
     }
 }
@@ -544,6 +595,40 @@ mod tests {
     /// test fails, you changed the wire in a way that breaks old nodes;
     /// either revert to an additive shape or make the fleet-orphaning an
     /// explicit, human-gated decision instead of editing the test.
+    /// driffs SDK-A2: the per-attempt delivery round-trips (the runner gets it
+    /// on stdin) and the redaction helper never returns a grant value.
+    #[test]
+    fn a2_delivery_round_trips_and_redacts() {
+        let mut env = std::collections::BTreeMap::new();
+        env.insert(
+            "DRIFFS_COMPONENT_DELIVERY".to_string(),
+            "tok-secret".to_string(),
+        );
+        let delivery = JobDelivery { env_variables: env };
+        let json = serde_json::to_value(&delivery).unwrap();
+        assert_eq!(
+            json,
+            json!({"envVariables": {"DRIFFS_COMPONENT_DELIVERY": "tok-secret"}})
+        );
+        assert_eq!(
+            format!("{delivery:?}"),
+            "JobDelivery { env_variables: <1 redacted> }"
+        );
+        let frame =
+            r#"{"type":"jobAssign","jobId":"j","delivery":{"envVariables":{"K":"tok-secret"}}}"#;
+        let redacted = redact_frame_for_log(frame);
+        assert!(!redacted.contains("tok-secret"), "{redacted}");
+        assert!(redacted.contains(r#""jobId":"j""#), "{redacted}");
+        assert_eq!(
+            redact_frame_for_log(r#"{"type":"ping","tenant":"t"}"#),
+            r#"{"tenant":"t","type":"ping"}"#
+        );
+        assert_eq!(
+            redact_frame_for_log(r#"{"jobId":"j","delivery":{"envV"#),
+            r#"{"jobId":"j",<redacted>"#
+        );
+    }
+
     #[test]
     fn protocol_version_stays_pinned_at_2() {
         assert_eq!(PROTOCOL_VERSION, 2);

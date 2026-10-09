@@ -221,6 +221,38 @@
       }
     },
     {
+      "name": "jobAssign (delivery PRESENT — per-attempt grants env for the render page, driffs SDK-A2)",
+      "direction": "server",
+      "wire": {
+        "type": "jobAssign",
+        "tenant": "driffs",
+        "jobId": "job-render-abc123",
+        "attempt": 1,
+        "kind": "gpu",
+        "durationFrames": 300,
+        "fps": 30,
+        "codec": "h264",
+        "bundleSha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        "bundleGetUrl": "https://r2.example.com/bundles/9f86.tar.gz?sig=1",
+        "payloadSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "payloadGetUrl": "https://r2.example.com/render-payloads/aaaa.tar.gz?sig=payload",
+        "browserSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "browserGetUrl": "https://r2.example.com/render-browsers/bbbb.tar.gz?sig=browser",
+        "inputPropsGetUrl": "https://r2.example.com/renders/t1/input-props.json?sig=2",
+        "assetGetUrls": [
+          "https://r2.example.com/assets/a.png?sig=3"
+        ],
+        "outputPutUrl": "https://r2.example.com/renders/t1/out.mp4?sig=4",
+        "outputKey": "renders/t1/out.mp4",
+        "purgeAfter": true,
+        "delivery": {
+          "envVariables": {
+            "DRIFFS_COMPONENT_DELIVERY": "{\"schemaVersion\":1,\"origin\":\"https://components.example\",\"grants\":{\"aaaa\":\"fixture-token-not-a-secret\"}}"
+          }
+        }
+      }
+    },
+    {
       "name": "jobAssign (still directive — one lossless PNG frame, FARM-STILL)",
       "direction": "server",
       "wire": {
@@ -469,6 +501,39 @@
         "outputPutUrl": "https://r2.example.com/renders/t1/out.mp4?sig=4",
         "outputKey": "renders/t1/out.mp4",
         "purgeAfter": true
+      }
+    },
+    {
+      "name": "jobAssign with a non-string delivery env value",
+      "direction": "server",
+      "reason": "delivery.envVariables is a string-to-string map on both sides (Remotion envVariables); a number must not parse.",
+      "wire": {
+        "type": "jobAssign",
+        "tenant": "driffs",
+        "jobId": "job-render-abc123",
+        "attempt": 1,
+        "kind": "gpu",
+        "durationFrames": 300,
+        "fps": 30,
+        "codec": "h264",
+        "bundleSha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        "bundleGetUrl": "https://r2.example.com/bundles/9f86.tar.gz?sig=1",
+        "payloadSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "payloadGetUrl": "https://r2.example.com/render-payloads/aaaa.tar.gz?sig=payload",
+        "browserSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "browserGetUrl": "https://r2.example.com/render-browsers/bbbb.tar.gz?sig=browser",
+        "inputPropsGetUrl": "https://r2.example.com/renders/t1/input-props.json?sig=2",
+        "assetGetUrls": [
+          "https://r2.example.com/assets/a.png?sig=3"
+        ],
+        "outputPutUrl": "https://r2.example.com/renders/t1/out.mp4?sig=4",
+        "outputKey": "renders/t1/out.mp4",
+        "purgeAfter": true,
+        "delivery": {
+          "envVariables": {
+            "DRIFFS_COMPONENT_DELIVERY": 42
+          }
+        }
       }
     }
   ]

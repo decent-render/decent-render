@@ -1264,7 +1264,7 @@ async fn run_session(
                                     _ => {}
                                 }
                             }
-                            Err(e) => tracing::warn!(error = %e, frame = %text, "unparseable frame from server"),
+                            Err(e) => log_unparseable_server_frame(&e, &text),
                         }
                     }
                     Some(Ok(Message::Close(close))) => {
@@ -1556,6 +1556,17 @@ pub async fn run_until_exit(
             Err(e) => return Err(e),
         }
     }
+}
+
+/// The whole-frame log for a server frame that failed to parse. The text is
+/// redacted first ([`crate::protocol::redact_frame_for_log`]): a malformed
+/// jobAssign may still carry per-attempt delivery grants (driffs SDK-A2).
+fn log_unparseable_server_frame(error: &dyn std::fmt::Display, text: &str) {
+    tracing::warn!(
+        error = %error,
+        frame = %crate::protocol::redact_frame_for_log(text),
+        "unparseable frame from server"
+    );
 }
 
 fn log_server_message(msg: &ServerMessage, allow_real_jobs: bool) {

@@ -37,6 +37,12 @@ type SharedRenderOptions = {
   browserExecutable: string | null;
   chromeMode: 'chrome-for-testing';
   chromiumOptions: {gl: 'angle'};
+  /**
+   * driffs SDK-A2: the job's per-attempt delivery env (the jobAssign
+   * `delivery.envVariables`), read by the render page as `process.env`.
+   * Present only when the job carries delivery.
+   */
+  envVariables?: Record<string, string>;
 };
 
 export type RendererApi<TComposition extends MinimalComposition> = {

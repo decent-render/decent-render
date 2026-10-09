@@ -302,6 +302,19 @@ export const JobAssignMessageSchema = z.object({
 	 * Rust's Deserialize for JobAssignMessage — neither side may accept it).
 	 */
 	still: StillDirectiveSchema.optional(),
+	/**
+	 * PER-ATTEMPT DELIVERY (driffs SDK-A2) — optional; absent ⇒ no delivery.
+	 * The tenant's short-lived, attempt-scoped grants for this job's custom
+	 * components, minted at ASSIGNMENT by dispatch's callback to the tenant.
+	 * The runner passes `envVariables` to Remotion (`selectComposition`,
+	 * `renderMedia`, `renderStill`) so the render page can fetch the granted
+	 * artifacts. Secret-bearing: never persisted, never logged — the
+	 * supervisor hands it to the runner on stdin only, and its Rust `Debug`
+	 * prints the entry count, never a value.
+	 */
+	delivery: z
+		.object({envVariables: z.record(z.string(), z.string())})
+		.optional(),
 })
 	// Cross-field bound, ON the schema so every parse path refuses a still
 	// outside the composition at parse time (fix1 P3-2 wording): fixture

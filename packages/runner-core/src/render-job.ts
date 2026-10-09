@@ -286,6 +286,11 @@ export async function renderJob<TComposition extends MinimalComposition>(
       browserExecutable: options.browserExecutable ?? null,
       chromeMode: 'chrome-for-testing',
       chromiumOptions: {gl: 'angle'},
+      // driffs SDK-A2: the attempt's delivery grants reach the render page
+      // as process.env — the same envVariables channel Lambda uses. Every
+      // Remotion call below spreads renderOptions, so select, renderMedia
+      // and renderStill all carry it. Never logged.
+      ...(assign.delivery ? {envVariables: assign.delivery.envVariables} : {}),
     } as const;
 
     // ── FARM-STILL: the still branch ────────────────────────────────────

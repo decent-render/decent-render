@@ -3836,3 +3836,100 @@ while true; do sleep 5; done
     std::fs::remove_dir_all(&payload2).ok();
     let _ = std::fs::remove_file(&armed);
 }
+
+// ── driffs SDK-A2: per-attempt delivery grants never reach a log ─────────
+
+/// A tracing writer that keeps every formatted line in memory.
+#[derive(Clone, Default)]
+struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLogs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+    type Writer = CapturedLogs;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+fn captured(run: impl FnOnce()) -> String {
+    let logs = CapturedLogs::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .finish();
+    tracing::subscriber::with_default(subscriber, run);
+    let bytes = logs.0.lock().unwrap().clone();
+    String::from_utf8(bytes).unwrap()
+}
+
+const DELIVERY_SECRET: &str = "grant-token-that-must-never-be-logged";
+
+fn assign_frame_with_delivery() -> String {
+    format!(
+        r#"{{"type":"jobAssign","tenant":"driffs","jobId":"job-a2","attempt":1,"kind":"standard","durationFrames":90,"fps":30,"codec":"h264","bundleSha256":"b","bundleGetUrl":"https://b","payloadSha256":"p","payloadGetUrl":"https://p","inputPropsGetUrl":"https://i","assetGetUrls":[],"outputPutUrl":"https://o","outputKey":"k","purgeAfter":true,"delivery":{{"envVariables":{{"DRIFFS_COMPONENT_DELIVERY":"{DELIVERY_SECRET}"}}}}}}"#
+    )
+}
+
+#[test]
+fn a2_the_assign_frame_log_never_prints_delivery() {
+    let msg: ServerMessage = serde_json::from_str(&assign_frame_with_delivery()).unwrap();
+    for allow in [true, false] {
+        let out = captured(|| log_server_message(&msg, allow));
+        assert!(out.contains("job-a2"), "the assign log line ran: {out}");
+        assert!(
+            !out.contains(DELIVERY_SECRET),
+            "assign-frame log leaked a grant: {out}"
+        );
+    }
+    // And no Debug of the frame can leak it either.
+    let debug = format!("{msg:?}");
+    assert!(
+        !debug.contains(DELIVERY_SECRET),
+        "Debug leaked a grant: {debug}"
+    );
+    assert!(
+        debug.contains("<1 redacted>"),
+        "Debug names the redaction: {debug}"
+    );
+}
+
+#[test]
+fn a2_the_unparseable_frame_log_redacts_delivery() {
+    // A jobAssign that fails the parse (a still frame past the end) but
+    // still carries delivery: the whole-frame log must not print the grant.
+    let broken = assign_frame_with_delivery().replace(
+        r#""purgeAfter":true"#,
+        r#""purgeAfter":true,"still":{"frame":500,"format":"png"}"#,
+    );
+    let parse_error = serde_json::from_str::<ServerMessage>(&broken).unwrap_err();
+    let out = captured(|| log_unparseable_server_frame(&parse_error, &broken));
+    assert!(
+        out.contains("unparseable frame from server"),
+        "the log line ran: {out}"
+    );
+    assert!(
+        out.contains("job-a2"),
+        "the rest of the frame is still logged: {out}"
+    );
+    assert!(
+        !out.contains(DELIVERY_SECRET),
+        "whole-frame log leaked a grant: {out}"
+    );
+    // Truncated text (not JSON) is cut at the delivery key.
+    let truncated = &broken[..broken.len() - 5];
+    let out = captured(|| log_unparseable_server_frame(&"eof", truncated));
+    assert!(
+        !out.contains(DELIVERY_SECRET),
+        "truncated-frame log leaked a grant: {out}"
+    );
+}
