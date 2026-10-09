@@ -3927,9 +3927,87 @@ fn a2_the_unparseable_frame_log_redacts_delivery() {
     );
     // Truncated text (not JSON) is cut at the delivery key.
     let truncated = &broken[..broken.len() - 5];
-    let out = captured(|| log_unparseable_server_frame(&"eof", truncated));
+    let eof = serde_json::from_str::<ServerMessage>(truncated).unwrap_err();
+    let out = captured(|| log_unparseable_server_frame(&eof, truncated));
     assert!(
         !out.contains(DELIVERY_SECRET),
         "truncated-frame log leaked a grant: {out}"
     );
+}
+
+/// Parse `text` as the connection loop does and log the failure the same way.
+fn log_of_failed_parse(text: &str) -> String {
+    let error = serde_json::from_str::<ServerMessage>(text).unwrap_err();
+    captured(|| log_unparseable_server_frame(&error, text))
+}
+
+#[test]
+fn a2_a_malformed_delivery_never_reaches_the_log_through_the_parser_error() {
+    // The F3 hostile case: serde's error text quotes the offending string,
+    // so a delivery of the wrong shape carried the grant into the error field.
+    let frame = assign_frame_with_delivery();
+    let delivery = format!(
+        r#""delivery":{{"envVariables":{{"DRIFFS_COMPONENT_DELIVERY":"{DELIVERY_SECRET}"}}}}"#
+    );
+    assert!(frame.contains(&delivery), "the fixture carries the grant");
+    let malformed = [
+        // delivery is a bare string (the reviewer's exact shape)
+        frame.replace(&delivery, &format!(r#""delivery":"{DELIVERY_SECRET}""#)),
+        // envVariables is a string, not a map
+        frame.replace(
+            &delivery,
+            &format!(r#""delivery":{{"envVariables":"{DELIVERY_SECRET}"}}"#),
+        ),
+        // the bare-string shape with the key spelled through a JSON escape,
+        // which serde decodes to delivery
+        frame.replace(&delivery, &format!(r#""delivery":"{DELIVERY_SECRET}""#)),
+    ];
+    let mut leaks = Vec::new();
+    for text in &malformed {
+        assert!(
+            text.contains(DELIVERY_SECRET),
+            "the probe carries the grant"
+        );
+        let out = log_of_failed_parse(text);
+        assert!(
+            out.contains("unparseable frame from server") && out.contains("error_kind="),
+            "the log line ran, with the error's shape, for {text}: {out}"
+        );
+        if out.contains(DELIVERY_SECRET) {
+            leaks.push(format!("parser-error log leaked a grant for {text}: {out}"));
+        }
+    }
+    assert!(leaks.is_empty(), "{}", leaks.join("\n"));
+}
+
+#[test]
+fn a2_a_malformed_frame_carrying_delivery_never_logs_it() {
+    let frame = assign_frame_with_delivery();
+    let malformed = [
+        // a well-formed delivery beside a field of the wrong type
+        frame.replace(r#""fps":30"#, r#""fps":"thirty""#),
+        // an unknown job kind (serde names the variant it got)
+        frame.replace(r#""kind":"standard""#, r#""kind":"bogus""#),
+        // truncated after the grant, with the key spelled through an escape
+        {
+            let escaped = frame.replace(r#""delivery""#, r#""deliv\u0065ry""#);
+            escaped[..escaped.len() - 3].to_string()
+        },
+    ];
+    let mut leaks = Vec::new();
+    for text in &malformed {
+        assert!(
+            text.contains(DELIVERY_SECRET),
+            "the probe carries the grant"
+        );
+        let out = log_of_failed_parse(text);
+        assert!(
+            out.contains("unparseable frame from server") && out.contains("error_kind="),
+            "the log line ran, with the error's shape, for {text}: {out}"
+        );
+        if out.contains(DELIVERY_SECRET) {
+            leaks.push(format!("whole-frame log leaked a grant for {text}: {out}"));
+        }
+    }
+    assert!(leaks.is_empty(), "{}", leaks.join("\n"));
 }

@@ -422,7 +422,9 @@ impl std::fmt::Debug for JobDelivery {
 
 /// A raw server frame, made safe for a log line: a parseable frame has its
 /// `delivery` replaced by a marker; an unparseable one is cut at the first
-/// `"delivery"` key (it may be a truncated jobAssign still carrying grants).
+/// `"delivery"` key or the first `\u` escape, whichever comes first (it may
+/// be a truncated jobAssign still carrying grants, and a key spelled
+/// `"deliv\u0065ry"` decodes to `delivery` without matching the literal).
 /// Every site that logs whole frame text goes through this.
 pub fn redact_frame_for_log(text: &str) -> String {
     if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(text) {
@@ -436,7 +438,11 @@ pub fn redact_frame_for_log(text: &str) -> String {
         }
         return value.to_string();
     }
-    match text.find("\"delivery\"") {
+    let cut = [text.find("\"delivery\""), text.find("\\u")]
+        .into_iter()
+        .flatten()
+        .min();
+    match cut {
         Some(at) => format!("{}<redacted>", &text[..at]),
         None => text.to_string(),
     }
@@ -626,6 +632,11 @@ mod tests {
         assert_eq!(
             redact_frame_for_log(r#"{"jobId":"j","delivery":{"envV"#),
             r#"{"jobId":"j",<redacted>"#
+        );
+        // A key spelled through an escape is cut at the escape.
+        assert_eq!(
+            redact_frame_for_log(r#"{"jobId":"j","deliv\u0065ry":{"envV"#),
+            r#"{"jobId":"j","deliv<redacted>"#
         );
     }
 

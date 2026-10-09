@@ -1558,12 +1558,21 @@ pub async fn run_until_exit(
     }
 }
 
-/// The whole-frame log for a server frame that failed to parse. The text is
-/// redacted first ([`crate::protocol::redact_frame_for_log`]): a malformed
-/// jobAssign may still carry per-attempt delivery grants (driffs SDK-A2).
-fn log_unparseable_server_frame(error: &dyn std::fmt::Display, text: &str) {
+/// The whole-frame log for a server frame that failed to parse. A malformed
+/// jobAssign may still carry per-attempt delivery grants (driffs SDK-A2), so
+/// neither half of the line prints raw input:
+/// - the text is redacted first ([`crate::protocol::redact_frame_for_log`]);
+/// - the parser error is logged by its shape only (category, line, column).
+///   serde_json's message quotes the input it rejected (`invalid type:
+///   string "<value>"`, `unknown variant "<value>"`), so a delivery of the
+///   wrong shape would carry the grant into the message. Scrubbing known
+///   substrings cannot work here: the value is the secret, and the key can be
+///   spelled through a JSON escape that a substring match never sees.
+fn log_unparseable_server_frame(error: &serde_json::Error, text: &str) {
     tracing::warn!(
-        error = %error,
+        error_kind = ?error.classify(),
+        line = error.line(),
+        column = error.column(),
         frame = %crate::protocol::redact_frame_for_log(text),
         "unparseable frame from server"
     );
