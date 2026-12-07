@@ -585,6 +585,48 @@ fn upgrade_outcome(
     }
 }
 
+/// Where Homebrew lives when it is not on PATH: Apple Silicon first, then
+/// Intel. The launchd daemon starts with launchd's minimal PATH
+/// (`/usr/bin:/bin:/usr/sbin:/sbin`), so a bare `brew` failed with "No such
+/// file or directory" on every unattended upgrade (Mac-min-1, 0.0.13).
+#[cfg(any(target_os = "macos", test))]
+const BREW_CANDIDATES: [&str; 2] = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"];
+
+/// The `brew` executable: the fixed Homebrew locations first, then each
+/// directory of `path_env`. `is_file` is injected so tests do not depend on
+/// what the machine running them has installed.
+#[cfg(any(target_os = "macos", test))]
+fn find_brew_in(
+    path_env: Option<&std::ffi::OsStr>,
+    is_file: impl Fn(&std::path::Path) -> bool,
+) -> Option<std::path::PathBuf> {
+    let fixed = BREW_CANDIDATES.iter().map(std::path::PathBuf::from);
+    let on_path = path_env
+        .map(|p| {
+            std::env::split_paths(p)
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(|d| d.join("brew"))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    fixed.chain(on_path).find(|c| is_file(c))
+}
+
+#[cfg(target_os = "macos")]
+fn find_brew() -> Option<std::path::PathBuf> {
+    find_brew_in(
+        std::env::var_os("PATH").as_deref(),
+        std::path::Path::is_file,
+    )
+}
+
+/// A `brew` command by absolute path. With no Homebrew found it falls back to
+/// the bare name, so the spawn error still names `brew`.
+#[cfg(target_os = "macos")]
+fn brew_command() -> std::process::Command {
+    std::process::Command::new(find_brew().unwrap_or_else(|| "brew".into()))
+}
+
 /// Version of the binary the NEXT `decent` invocation will run. On macOS
 /// that is Homebrew's opt link (`brew --prefix decent`), which follows the
 /// keg swap; `current_exe` would resolve into the OLD keg, which brew
@@ -593,10 +635,7 @@ fn upgrade_outcome(
 fn installed_version() -> Option<String> {
     #[cfg(target_os = "macos")]
     let exe = {
-        let out = std::process::Command::new("brew")
-            .args(["--prefix", "decent"])
-            .output()
-            .ok()?;
+        let out = brew_command().args(["--prefix", "decent"]).output().ok()?;
         std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()).join("bin/decent")
     };
     #[cfg(not(target_os = "macos"))]
@@ -663,7 +702,13 @@ fn upgrade_binary() -> anyhow::Result<UpgradeOutcome> {
         if latest.as_deref() == Some(before.as_str()) {
             return Ok(UpgradeOutcome::AlreadyCurrent(before));
         }
-        let mut brew = std::process::Command::new("brew");
+        if find_brew().is_none() {
+            anyhow::bail!(
+                "Homebrew not found (looked in {} and on PATH). Install Homebrew or upgrade manually and restart.",
+                BREW_CANDIDATES.join(", ")
+            );
+        }
+        let mut brew = brew_command();
         brew.args(["upgrade", "decent"]);
         match run_bounded(
             &mut brew,
@@ -721,7 +766,7 @@ fn upgrade_binary() -> anyhow::Result<UpgradeOutcome> {
 /// runs `brew upgrade` blind and verifies the binary afterwards).
 #[cfg(target_os = "macos")]
 fn refresh_homebrew_tap() -> Option<String> {
-    let repo = std::process::Command::new("brew")
+    let repo = brew_command()
         .args(["--repository", "decent-render/tap"])
         .output()
         .ok()
@@ -738,7 +783,7 @@ fn refresh_homebrew_tap() -> Option<String> {
     .unwrap_or(false);
     if !pulled {
         // Not a git checkout / offline: let brew do its full update.
-        let mut update = std::process::Command::new("brew");
+        let mut update = brew_command();
         update.args(["update", "--quiet"]);
         let _ = run_bounded(
             &mut update,
@@ -2892,6 +2937,44 @@ mod upgrade_tests {
         assert_eq!(parse_version_word(""), None);
         assert_eq!(version_triplet("rust-10.20.30"), Some([10, 20, 30]));
         assert_eq!(version_triplet("0.0.12garbage"), None);
+    }
+
+    #[test]
+    fn find_brew_prefers_apple_silicon_then_intel_then_path() {
+        use std::path::{Path, PathBuf};
+        let path = std::ffi::OsString::from("/usr/bin:/custom/bin");
+        let only =
+            |want: &'static [&'static str]| move |p: &Path| want.iter().any(|w| p == Path::new(w));
+        // Both fixed locations exist: Apple Silicon wins.
+        assert_eq!(
+            find_brew_in(
+                Some(&path),
+                only(&["/opt/homebrew/bin/brew", "/usr/local/bin/brew"])
+            ),
+            Some(PathBuf::from("/opt/homebrew/bin/brew"))
+        );
+        // Intel Mac: only /usr/local.
+        assert_eq!(
+            find_brew_in(
+                Some(&path),
+                only(&["/usr/local/bin/brew", "/custom/bin/brew"])
+            ),
+            Some(PathBuf::from("/usr/local/bin/brew"))
+        );
+        // Neither fixed location: fall back to PATH, in PATH order.
+        assert_eq!(
+            find_brew_in(Some(&path), only(&["/custom/bin/brew"])),
+            Some(PathBuf::from("/custom/bin/brew"))
+        );
+        // The launchd case: minimal PATH, no PATH at all — fixed path still found.
+        assert_eq!(
+            find_brew_in(None, only(&["/opt/homebrew/bin/brew"])),
+            Some(PathBuf::from("/opt/homebrew/bin/brew"))
+        );
+        // No Homebrew anywhere; an empty PATH entry must not turn into `./brew`.
+        let with_empty = std::ffi::OsString::from(":/usr/bin");
+        assert_eq!(find_brew_in(Some(&with_empty), only(&["brew"])), None);
+        assert_eq!(find_brew_in(None, |_| false), None);
     }
 
     #[test]

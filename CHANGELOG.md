@@ -8,6 +8,25 @@ The format follows Keep a Changelog and semantic versioning.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Auto-upgrade on macOS daemons could not find `brew`.** Under the
+  launchd daemon that `decent install` sets up, `decent auto-upgrade` (and
+  `decent upgrade` run by the daemon) failed with "Could not complete
+  `brew upgrade decent` (No such file or directory (os error 2))": launchd
+  starts the daemon with a PATH that has no Homebrew folder. `decent` now
+  runs `brew` by absolute path (`/opt/homebrew/bin/brew`, then
+  `/usr/local/bin/brew`, then PATH) and says plainly when Homebrew is not
+  found. `decent install` also writes a PATH into the launchd plist
+  (`/opt/homebrew/bin`, `/opt/homebrew/sbin`, `/usr/local/bin`,
+  `/usr/local/sbin`, then the system folders) so other tools resolve under
+  the daemon too. The auto-upgrade safety model (ADR 0001) is unchanged.
+  **Existing nodes:** the brew lookup works as soon as the node runs the new
+  binary; the plist PATH arrives only when the operator runs `decent
+  install` again after upgrading. Because the running 0.0.13 daemon cannot
+  upgrade itself, upgrade such a node once by hand (`brew update && brew
+  upgrade decent`, then `decent install`).
+
 ## [0.0.13] - 2026-09-10
 
 ### Added

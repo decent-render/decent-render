@@ -208,6 +208,14 @@ mod imp {
             .replace('>', "&gt;")
     }
 
+    /// PATH for the daemon. launchd starts agents with only
+    /// `/usr/bin:/bin:/usr/sbin:/sbin`, which has no Homebrew: `brew` (and
+    /// anything brew installed) was "No such file or directory" under the
+    /// daemon. Both Homebrew prefixes come first (Apple Silicon, then Intel),
+    /// then the system folders launchd would have given anyway.
+    pub(super) const LAUNCHD_PATH: &str =
+        "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin";
+
     fn build_plist(exe: &Path, dispatch_url: &str, log_path: &Path) -> String {
         let exe_str = exe.to_string_lossy();
         let mut args = String::new();
@@ -246,11 +254,14 @@ mod imp {
     <dict>
         <key>RUST_LOG</key>
         <string>info</string>
+        <key>PATH</key>
+        <string>{path}</string>
     </dict>
 </dict>
 </plist>
 "#,
             label = LABEL,
+            path = LAUNCHD_PATH,
             log = xml_escape(&log_path.display().to_string()),
         )
     }
@@ -1066,6 +1077,46 @@ mod tests {
         assert!(text.contains("Environment=RUST_LOG=info"), "{text}");
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let _ = text;
+    }
+
+    /// The daemon must find Homebrew: launchd's default PATH has neither
+    /// `/opt/homebrew/bin` nor `/usr/local/bin`, and `decent upgrade` under
+    /// the daemon failed with "No such file or directory" (Mac-min-1, 0.0.13).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_plist_sets_a_path_that_includes_homebrew() {
+        let text = rendered_unit(&spec());
+        let expected = format!(
+            "<key>PATH</key>\n        <string>{}</string>",
+            imp::LAUNCHD_PATH
+        );
+        assert!(text.contains(&expected), "{text}");
+        let dirs: Vec<&str> = imp::LAUNCHD_PATH.split(':').collect();
+        for dir in [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
+        ] {
+            assert!(
+                dirs.contains(&dir),
+                "{dir} missing from {}",
+                imp::LAUNCHD_PATH
+            );
+        }
+        // Apple Silicon Homebrew before Intel, both before the system folders.
+        let pos = |d: &str| dirs.iter().position(|x| *x == d).unwrap();
+        assert!(pos("/opt/homebrew/bin") < pos("/usr/local/bin"));
+        assert!(pos("/usr/local/bin") < pos("/usr/bin"));
+        // The value lands inside EnvironmentVariables, so the plist stays valid
+        // and still sets RUST_LOG.
+        let env = text
+            .split("<key>EnvironmentVariables</key>")
+            .nth(1)
+            .unwrap();
+        assert!(env.contains("<key>RUST_LOG</key>") && env.contains("<key>PATH</key>"));
     }
 
     /// macOS label is the identity launchctl addresses the agent by; the
