@@ -407,6 +407,19 @@ enum Command {
             default_value = DEFAULT_DISPATCH_WS
         )]
         dispatch_url: String,
+        /// macOS: install a system service (LaunchDaemon) that starts at boot
+        /// without anyone logged in and survives logout. Asks for the
+        /// administrator password once, in the standard macOS dialog. Also
+        /// turns on "start up after a power failure" on desktop Macs.
+        #[arg(long)]
+        system: bool,
+        /// Internal: the operator the system service runs as (set by the
+        /// unprivileged half of `--system`; under `sudo`, SUDO_USER).
+        #[arg(long, hide = true)]
+        as_user: Option<String>,
+        /// Internal: that operator's home folder.
+        #[arg(long, hide = true)]
+        home: Option<std::path::PathBuf>,
     },
     /// Uninstall the daemon: stops it and removes the unit file.
     Uninstall,
@@ -842,6 +855,126 @@ fn refresh_homebrew_tap() -> Option<String> {
     parse_formula_version(&formula)
 }
 
+/// `decent install --system`. Run as the operator, it checks the token,
+/// creates the log file as the operator, says what will happen, and asks
+/// for the administrator password once (macOS dialog) to run the root half.
+/// Run as root (that root half, or `sudo decent install --system`), it
+/// writes and loads the LaunchDaemon.
+#[cfg(target_os = "macos")]
+fn install_system_command(
+    dispatch_url: String,
+    as_user: Option<String>,
+    home: Option<std::path::PathBuf>,
+) -> anyhow::Result<()> {
+    // SAFETY: geteuid has no preconditions.
+    let root = unsafe { libc::geteuid() == 0 };
+    let exe = std::env::current_exe()?;
+    if !root {
+        if load_token().is_empty() {
+            anyhow::bail!(
+                "No worker token stored. Run `decent login` first, then `decent install --system`."
+            );
+        }
+        let user = std::env::var("USER")
+            .ok()
+            .filter(|u| !u.is_empty() && u != "root")
+            .ok_or_else(|| {
+                anyhow::anyhow!("Could not tell which user you are (USER is not set).")
+            })?;
+        let home = std::path::PathBuf::from(
+            std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("HOME is not set"))?,
+        );
+        let log_path = service::default_log_path(&token_path()?)?;
+        ensure_private_log_file(&log_path)?;
+        println!("Installing the node as a system service. This will:");
+        println!("  1. remove the login-session agent, if there is one;");
+        println!(
+            "  2. write {} (runs as {user}, starts at boot, no login needed);",
+            service::SYSTEM_PLIST
+        );
+        println!("  3. start it;");
+        println!("  4. turn on \"start up automatically after a power failure\" (desktop Macs).");
+        println!("macOS will ask for an administrator password once.");
+        let argv = vec![
+            exe.display().to_string(),
+            "install".into(),
+            "--system".into(),
+            "--dispatch-url".into(),
+            dispatch_url,
+            "--as-user".into(),
+            user,
+            "--home".into(),
+            home.display().to_string(),
+        ];
+        service::run_as_admin(
+            &argv,
+            "decent wants to install the render node as a system service, so it keeps running without a login.",
+        )?;
+        return Ok(());
+    }
+    // Root half.
+    let user = as_user
+        .or_else(|| std::env::var("SUDO_USER").ok())
+        .filter(|u| !u.is_empty() && u != "root")
+        .ok_or_else(|| {
+            anyhow::anyhow!("Run `decent install --system` as yourself (not as root); it asks for the password.")
+        })?;
+    let home = match home {
+        Some(h) => h,
+        None => home_of(&user)?,
+    };
+    let token = home.join(".config/decent/worker-token");
+    if !token.exists() {
+        anyhow::bail!(
+            "No worker token for {user} at {}. Run `decent login` as {user} first.",
+            token.display()
+        );
+    }
+    let log_path = token.with_file_name("decent.log");
+    let report = service::install_system(
+        &ServiceSpec {
+            exe: exe.clone(),
+            dispatch_url,
+            log_path: log_path.clone(),
+        },
+        &user,
+        &home,
+    )?;
+    println!("Installed the node as a system service.");
+    println!("  binary: {}", exe.display());
+    println!("  unit:   {}", report.unit_path.display());
+    println!("  log:    {}", log_path.display());
+    for note in report.notes {
+        println!("  {note}");
+    }
+    println!("Check it with `decent status` and `decent doctor`.");
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn install_system_command(
+    _dispatch_url: String,
+    _as_user: Option<String>,
+    _home: Option<std::path::PathBuf>,
+) -> anyhow::Result<()> {
+    anyhow::bail!(
+        "`--system` is for macOS. On Linux, `decent install` already runs a systemd unit that survives logout (lingering)."
+    )
+}
+
+/// A user's home folder from the directory service.
+#[cfg(target_os = "macos")]
+fn home_of(user: &str) -> anyhow::Result<std::path::PathBuf> {
+    let out = std::process::Command::new("/usr/bin/dscl")
+        .args([".", "-read", &format!("/Users/{user}"), "NFSHomeDirectory"])
+        .output()?;
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .nth(1)
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| anyhow::anyhow!("Could not find the home folder of {user}"))
+}
+
 /// Resolve the worker token: explicit `--token` / WORKER_TOKEN env wins,
 /// else the token file written by `decent login`. Errors if none.
 fn resolve_token(token: Option<String>) -> anyhow::Result<String> {
@@ -1252,7 +1385,21 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
 
-        Command::Install { dispatch_url } => {
+        Command::Install {
+            dispatch_url,
+            system: true,
+            as_user,
+            home,
+        } => {
+            validate_dispatch_url(&dispatch_url)?;
+            install_system_command(dispatch_url, as_user, home)
+        }
+
+        Command::Install {
+            dispatch_url,
+            system: false,
+            ..
+        } => {
             validate_dispatch_url(&dispatch_url)?;
             // Guard: refuse to install a daemon that would bail-loop with no
             // token (start would exit immediately, launchd would restart it).
@@ -2261,6 +2408,9 @@ async fn run_doctor() -> i32 {
         disk_check(),
         version_check(),
     ];
+    let mut checks = checks;
+    #[cfg(target_os = "macos")]
+    checks.extend(unattended_checks(&MacFacts::read()));
     for check in &checks {
         println!("{}", render_check(check));
     }
@@ -2274,6 +2424,205 @@ async fn run_doctor() -> i32 {
     exit_code(&checks)
 }
 
+// ── Unattended-node checks (macOS, 2026-12-08) ───────────────────────────
+//
+// What would have caught the night of KOMMERZ order 1: the node ran as a
+// login-session agent (stopped at logout) and the Mac slept between jobs.
+// Every fact is readable without root; the verdicts are a pure function of
+// the facts so each one is unit-tested.
+
+#[cfg(any(target_os = "macos", test))]
+/// The Mac settings an unattended node depends on.
+#[derive(Debug, Clone, Default)]
+struct MacFacts {
+    /// /Library/LaunchDaemons plist present.
+    system_mode: bool,
+    /// ~/Library/LaunchAgents plist present.
+    agent_installed: bool,
+    /// The daemon's while-available keep-awake, from its status snapshot.
+    available_keep_awake: Option<KeepAwakeState>,
+    /// Minutes until system sleep on mains power (0 = never). None = unknown.
+    ac_sleep_minutes: Option<u32>,
+    /// Automatic logout after inactivity, seconds (0/None = off).
+    autologout_seconds: Option<u64>,
+    /// Automatic login is configured.
+    autologin: bool,
+    /// "Start up after a power failure". None = this Mac has no such setting.
+    autorestart: Option<bool>,
+    /// FileVault on. None = unknown.
+    filevault_on: Option<bool>,
+}
+
+#[cfg(target_os = "macos")]
+impl MacFacts {
+    fn read() -> Self {
+        let run = |cmd: &str, args: &[&str]| -> Option<(bool, String)> {
+            let o = std::process::Command::new(cmd).args(args).output().ok()?;
+            Some((
+                o.status.success(),
+                String::from_utf8_lossy(&o.stdout).into_owned(),
+            ))
+        };
+        let custom = run("/usr/bin/pmset", &["-g", "custom"])
+            .map(|(_, o)| o)
+            .unwrap_or_default();
+        let current = run("/usr/bin/pmset", &["-g"])
+            .map(|(_, o)| o)
+            .unwrap_or_default();
+        let autologout = run(
+            "/usr/bin/defaults",
+            &[
+                "read",
+                "/Library/Preferences/.GlobalPreferences",
+                "com.apple.autologout.AutoLogOutDelay",
+            ],
+        )
+        .filter(|(ok, _)| *ok)
+        .and_then(|(_, o)| o.trim().parse().ok());
+        let autologin = run(
+            "/usr/bin/defaults",
+            &[
+                "read",
+                "/Library/Preferences/com.apple.loginwindow",
+                "autoLoginUser",
+            ],
+        )
+        .is_some_and(|(ok, _)| ok);
+        let filevault =
+            run("/usr/bin/fdesetup", &["status"]).map(|(_, o)| o.contains("FileVault is On"));
+        let agent_installed = std::env::var_os("HOME")
+            .map(|h| {
+                std::path::Path::new(&h)
+                    .join("Library/LaunchAgents/com.decent-render.decent.plist")
+                    .exists()
+            })
+            .unwrap_or(false);
+        MacFacts {
+            system_mode: service::system_installed(),
+            agent_installed,
+            available_keep_awake: read_daemon_snapshot()
+                .filter(|s| s.is_fresh())
+                .and_then(|s| s.available_keep_awake),
+            ac_sleep_minutes: pmset_ac_value(&custom, "sleep"),
+            autologout_seconds: autologout,
+            autologin,
+            autorestart: pmset_value(&current, "autorestart").map(|v| v != 0),
+            filevault_on: filevault,
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+/// `key value` from a `pmset -g` listing (first match).
+fn pmset_value(listing: &str, key: &str) -> Option<u32> {
+    listing.lines().find_map(|l| {
+        let mut it = l.split_whitespace();
+        (it.next()? == key).then(|| it.next()?.parse().ok())?
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+/// `key value` from the "AC Power:" section of `pmset -g custom`.
+fn pmset_ac_value(custom: &str, key: &str) -> Option<u32> {
+    let ac = custom.split("AC Power:").nth(1)?;
+    let section = ac.split("Battery Power:").next().unwrap_or(ac);
+    pmset_value(section, key)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn unattended_checks(f: &MacFacts) -> Vec<Check> {
+    let mut out = Vec::new();
+    let check = |name, level, detail: &str| Check {
+        name,
+        level,
+        detail: detail.to_string(),
+    };
+    // Service mode.
+    out.push(match (f.system_mode, f.agent_installed) {
+        (true, true) => check(
+            "service",
+            Level::Fail,
+            "both a system service and a login-session agent are installed; two nodes would run. Fix: decent install --system (it removes the agent)",
+        ),
+        (true, false) => check(
+            "service",
+            Level::Ok,
+            "system service: starts at boot and keeps running without a login",
+        ),
+        (false, true) => check(
+            "service",
+            Level::Warn,
+            "login-session agent: the node stops when you log out and waits for a login after a restart. Fix: decent install --system",
+        ),
+        (false, false) => check("service", Level::Warn, "not installed. Fix: decent install --system"),
+    });
+    let installed = f.system_mode || f.agent_installed;
+    // Sleep (only meaningful once a node is installed).
+    if installed {
+        out.push(match (f.available_keep_awake, f.ac_sleep_minutes) {
+        (Some(KeepAwakeState::Held), _) => check(
+            "sleep",
+            Level::Ok,
+            "decent keeps this Mac awake while the node is available (mains power; the display may sleep)",
+        ),
+        (_, Some(0)) => check("sleep", Level::Ok, "this Mac never sleeps on mains power"),
+        (Some(KeepAwakeState::FailedToAcquire), _) => check(
+            "sleep",
+            Level::Warn,
+            "decent could not start its keep-awake (/usr/bin/caffeinate), so this Mac may sleep and drop off. See `decent logs`",
+        ),
+        _ => check(
+            "sleep",
+            Level::Warn,
+            "this Mac may sleep right now: the node is not running or not connected, so it holds no keep-awake. Fix: decent resume, then decent status",
+        ),
+    });
+    }
+    // Automatic logout.
+    let logout = f.autologout_seconds.filter(|s| *s > 0);
+    if let Some(secs) = logout {
+        let mins = secs / 60;
+        out.push(if f.system_mode {
+            check(
+                "auto-logout",
+                Level::Ok,
+                &format!("on ({mins} min), but the system service does not need a login"),
+            )
+        } else {
+            check(
+                "auto-logout",
+                Level::Fail,
+                &format!("macOS logs you out after {mins} min of inactivity, which stops the node. Fix: decent install --system (or System Settings > Privacy & Security > Advanced)"),
+            )
+        });
+    }
+    // Automatic login matters only for the agent.
+    if f.agent_installed && !f.system_mode && !f.autologin {
+        out.push(check(
+            "auto-login",
+            Level::Warn,
+            "after a restart the node waits until someone logs in. Fix: decent install --system",
+        ));
+    }
+    // Power cut.
+    if f.autorestart == Some(false) {
+        out.push(check(
+            "power-cut",
+            Level::Warn,
+            "this Mac stays off after a power cut. Fix: decent install --system turns it on (or System Settings > Energy > Start up automatically after a power failure)",
+        ));
+    }
+    // FileVault.
+    if f.filevault_on == Some(true) {
+        out.push(check(
+            "filevault",
+            Level::Warn,
+            "after a restart this Mac waits at the FileVault password screen, and the node does not start until someone types it. For a dedicated node: System Settings > Privacy & Security > FileVault",
+        ));
+    }
+    out
+}
+
 /// The epoch seconds `now` the doctor checks compare against. A fn (not a
 /// frozen value) so it is exactly the clock the production path reads.
 fn now_secs() -> u64 {
@@ -2281,6 +2630,91 @@ fn now_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod unattended_doctor_tests {
+    use super::*;
+
+    fn level(checks: &[Check], name: &str) -> Option<Level> {
+        checks.iter().find(|c| c.name == name).map(|c| c.level)
+    }
+
+    /// Mac-min-1 on the night of KOMMERZ order 1: agent, auto-logout on,
+    /// the Mac free to sleep. Doctor must flag all of it.
+    #[test]
+    fn the_order_1_night_is_caught() {
+        let f = MacFacts {
+            agent_installed: true,
+            ac_sleep_minutes: Some(10),
+            autologout_seconds: Some(3600),
+            autorestart: Some(false),
+            ..Default::default()
+        };
+        let c = unattended_checks(&f);
+        assert_eq!(level(&c, "service"), Some(Level::Warn));
+        assert_eq!(level(&c, "sleep"), Some(Level::Warn));
+        assert_eq!(level(&c, "auto-logout"), Some(Level::Fail));
+        assert_eq!(level(&c, "auto-login"), Some(Level::Warn));
+        assert_eq!(level(&c, "power-cut"), Some(Level::Warn));
+        assert_eq!(exit_code(&c), 1);
+        assert!(c.iter().all(|x| x.level == Level::Ok
+            || x.detail.contains("Fix")
+            || x.detail.contains("decent")));
+    }
+
+    #[test]
+    fn a_system_service_that_keeps_the_mac_awake_is_clean() {
+        let f = MacFacts {
+            system_mode: true,
+            available_keep_awake: Some(KeepAwakeState::Held),
+            ac_sleep_minutes: Some(10),
+            autologout_seconds: Some(3600),
+            autorestart: Some(true),
+            filevault_on: Some(false),
+            ..Default::default()
+        };
+        let c = unattended_checks(&f);
+        assert!(c.iter().all(|x| x.level == Level::Ok), "{c:?}");
+        assert_eq!(
+            level(&c, "auto-login"),
+            None,
+            "a system service needs no login"
+        );
+    }
+
+    #[test]
+    fn duplicates_filevault_and_a_laptop_are_reported() {
+        let f = MacFacts {
+            system_mode: true,
+            agent_installed: true,
+            filevault_on: Some(true),
+            autorestart: None,
+            ..Default::default()
+        };
+        let c = unattended_checks(&f);
+        assert_eq!(level(&c, "service"), Some(Level::Fail));
+        assert_eq!(level(&c, "filevault"), Some(Level::Warn));
+        assert_eq!(level(&c, "power-cut"), None, "laptops have no such setting");
+    }
+
+    #[test]
+    fn a_mac_without_a_node_gets_only_the_install_advice() {
+        let c = unattended_checks(&MacFacts::default());
+        assert_eq!(level(&c, "service"), Some(Level::Warn));
+        assert_eq!(level(&c, "sleep"), None);
+        assert_eq!(level(&c, "auto-login"), None);
+    }
+
+    #[test]
+    fn pmset_listings_are_read() {
+        let custom = "Battery Power:\n sleep                1\n womp 0\nAC Power:\n womp 1\n sleep                0\n";
+        assert_eq!(pmset_ac_value(custom, "sleep"), Some(0));
+        let current = "System-wide power settings:\nCurrently in use:\n autorestart          1\n sleep                1 (sleep prevented by caffeinate)\n";
+        assert_eq!(pmset_value(current, "autorestart"), Some(1));
+        assert_eq!(pmset_value(current, "sleep"), Some(1));
+        assert_eq!(pmset_value(current, "missing"), None);
+    }
 }
 
 #[cfg(test)]
