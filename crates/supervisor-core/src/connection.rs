@@ -650,6 +650,10 @@ async fn run_session(
     }
 
     obs.update_status(|s| s.connection = ConnectionState::Registered);
+    // Registered = available for jobs: keep the Mac out of system sleep
+    // (mains power only) until this session ends. Dropped on every return
+    // path of run_session, so a disconnected or stopped node may sleep.
+    let _available_keep_awake = crate::keepawake::AvailableKeepAwake::acquire();
     obs.log(LogLine::info(format!(
         "Registered as {} ({:?})",
         register.chip, register.platform

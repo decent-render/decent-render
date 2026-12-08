@@ -283,6 +283,119 @@ impl Drop for JobKeepAwake {
     }
 }
 
+// ── While-available assertion (2026-12-08, Mac-min-1 slept twice) ──────────
+
+/// Process-wide state of the while-available guard: 0 none, 1 held,
+/// 2 failed to acquire. One session holds at most one guard.
+#[cfg(target_os = "macos")]
+static AVAILABLE_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Keeps the Mac out of system sleep while the node is AVAILABLE for jobs:
+/// registered with dispatch and not paused. Packet 18 held an assertion only
+/// during a render, so an idle node slept between jobs and dropped off the
+/// fleet (Mac-min-1, KOMMERZ order 1, twice). The operator should not have to
+/// run `sudo pmset` for a node to stay reachable.
+///
+/// `caffeinate -s` prevents system sleep and is honoured ONLY on mains power:
+/// a laptop on battery still sleeps normally, and the display may always
+/// sleep. Released (Drop) on pause, disconnect and shutdown, so a paused or
+/// stopped node lets the Mac sleep again. The per-render `-i` guard
+/// ([`JobKeepAwake`]) is unchanged and still covers battery-powered renders.
+#[derive(Debug)]
+pub struct AvailableKeepAwake {
+    #[cfg(target_os = "macos")]
+    child: Option<std::process::Child>,
+}
+
+impl AvailableKeepAwake {
+    /// Acquire the while-available assertion. Failure never fails the
+    /// session; it is logged and reported as "failed to acquire".
+    pub fn acquire() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            match Command::new("/usr/bin/caffeinate")
+                .arg("-s")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(child) => {
+                    AVAILABLE_STATE.store(1, Ordering::SeqCst);
+                    tracing::info!(
+                        pid = child.id(),
+                        "keeping the Mac awake while available (on mains power)"
+                    );
+                    Self { child: Some(child) }
+                }
+                Err(e) => {
+                    AVAILABLE_STATE.store(2, Ordering::SeqCst);
+                    tracing::warn!(error = %e, "caffeinate unavailable; the Mac may sleep while the node is available");
+                    Self { child: None }
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self {}
+        }
+    }
+
+    pub fn is_held(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.child.is_some()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    /// Test hook: the caffeinate child's pid, if held.
+    #[cfg(target_os = "macos")]
+    pub fn child_pid(&self) -> Option<u32> {
+        self.child.as_ref().map(|c| c.id())
+    }
+}
+
+impl Drop for AvailableKeepAwake {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            AVAILABLE_STATE.store(0, Ordering::SeqCst);
+            if let Some(mut child) = self.child.take() {
+                // SIGTERM releases the assertion at once. The reap happens
+                // on a plain thread: this Drop runs on the async runtime
+                // (session teardown) and must not block a worker.
+                unsafe {
+                    libc::kill(child.id() as i32, libc::SIGTERM);
+                }
+                std::thread::spawn(move || kill_child_tree(&mut child));
+                tracing::info!("released the while-available keep-awake");
+            }
+        }
+    }
+}
+
+/// What the while-available guard is doing in THIS process. `None` = no
+/// guard (not registered, paused, or stopped). Always
+/// `Some(Unavailable)` off macOS.
+pub fn available_state() -> Option<KeepAwakeState> {
+    #[cfg(target_os = "macos")]
+    {
+        match AVAILABLE_STATE.load(Ordering::SeqCst) {
+            1 => Some(KeepAwakeState::Held),
+            2 => Some(KeepAwakeState::FailedToAcquire),
+            _ => None,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Some(KeepAwakeState::Unavailable)
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn kill_child_tree(child: &mut std::process::Child) {
     use std::time::{Duration, Instant};
@@ -312,6 +425,37 @@ fn kill_child_tree(child: &mut std::process::Child) {
 #[cfg(test)]
 mod state_tests {
     use super::*;
+
+    /// The while-available guard holds a real `caffeinate -s` child and
+    /// releases it on drop, so a paused or stopped node lets the Mac sleep.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn available_guard_holds_caffeinate_s_and_releases_on_drop() {
+        let guard = AvailableKeepAwake::acquire();
+        assert!(guard.is_held());
+        // available_state() is process-wide and connection tests run
+        // sessions in parallel, so only the guard's own child is asserted.
+        let pid = guard.child_pid().unwrap();
+        let args = std::process::Command::new("ps")
+            .args(["-o", "args=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let args = String::from_utf8_lossy(&args.stdout);
+        assert!(args.contains("caffeinate -s"), "{args}");
+        drop(guard);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let alive = unsafe { libc::kill(pid as i32, 0) } == 0;
+            if !alive {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "caffeinate {pid} still running"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
 
     /// B-5: a guard whose acquire produced no child must never be
     /// reported as "held" — that is exactly the lie the status line told.

@@ -182,6 +182,49 @@ pub(crate) fn idle_sleep_label(state: Option<KeepAwakeState>) -> &'static str {
     }
 }
 
+/// One plain sentence: can this Mac sleep while the node is available, and
+/// why. `available` is the daemon's while-available guard; `on_battery` is
+/// read by the caller (`pmset -g batt`), because `caffeinate -s` only holds
+/// on mains power.
+pub(crate) fn sleep_line(available: Option<KeepAwakeState>, on_battery: bool) -> String {
+    match available {
+        Some(KeepAwakeState::Held) if on_battery => {
+            "this Mac MAY sleep: it is on battery, and decent keeps it awake only on mains power"
+                .to_string()
+        }
+        Some(KeepAwakeState::Held) => {
+            "this Mac stays awake while the node is available (decent keeps it awake; the display may sleep)"
+                .to_string()
+        }
+        Some(KeepAwakeState::FailedToAcquire) => {
+            "this Mac MAY sleep: decent could not start its keep-awake (/usr/bin/caffeinate) - see `decent logs`"
+                .to_string()
+        }
+        Some(KeepAwakeState::Unavailable) => {
+            "not managed on this platform (servers do not idle-sleep by default)".to_string()
+        }
+        None => "this Mac may sleep: the node is not available right now (paused, offline or stopped)"
+            .to_string(),
+    }
+}
+
+/// True when macOS reports battery power. Unknown (no pmset, desktop Mac,
+/// Linux) counts as mains.
+pub(crate) fn on_battery_power() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/pmset")
+            .args(["-g", "batt"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("'Battery Power'"))
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// The daemon's live status snapshot, parsed from the `daemon-status` file the
 /// running daemon writes every few seconds. Read by the separate `status`
 /// command so an operator can see connection/job state without the TUI.
@@ -193,6 +236,9 @@ struct DaemonSnapshot {
     /// What the daemon's idle-sleep guard actually did (B-5). `None` = no
     /// guard alive (idle, download phase, or a daemon predating the line).
     keep_awake: Option<KeepAwakeState>,
+    /// The while-available keep-awake (2026-12-08). `None` = not held
+    /// (paused, not registered, or a daemon predating the line).
+    available_keep_awake: Option<KeepAwakeState>,
     jobs_completed: u64,
     jobs_failed: u64,
     jobs_canceled: u64,
@@ -252,6 +298,7 @@ fn read_daemon_snapshot_from(path: &std::path::Path) -> Option<DaemonSnapshot> {
         connection: val("connection").to_string(),
         current_job,
         keep_awake: KeepAwakeState::from_token(val("keep_awake")),
+        available_keep_awake: KeepAwakeState::from_token(val("available_keep_awake")),
         jobs_completed: val("jobs_completed").parse().unwrap_or(0),
         jobs_failed: val("jobs_failed").parse().unwrap_or(0),
         jobs_canceled: val("jobs_canceled").parse().unwrap_or(0),
@@ -1005,6 +1052,12 @@ async fn main() -> anyhow::Result<()> {
                                     .map(|k| k.as_token())
                                     .unwrap_or(""),
                             );
+                            line(
+                                "available_keep_awake",
+                                keepawake::available_state()
+                                    .map(|k| k.as_token())
+                                    .unwrap_or(""),
+                            );
                             line("jobs_completed", &s.jobs_completed.to_string());
                             line("jobs_failed", &s.jobs_failed.to_string());
                             line("jobs_canceled", &s.jobs_canceled.to_string());
@@ -1314,6 +1367,10 @@ async fn main() -> anyhow::Result<()> {
                             idle_sleep_label(s.keep_awake)
                         );
                     }
+                    println!(
+                        "sleep       : {}",
+                        sleep_line(s.available_keep_awake, on_battery_power())
+                    );
                     println!(
                         "jobs        : {} done · {} failed · {} canceled",
                         s.jobs_completed, s.jobs_failed, s.jobs_canceled
@@ -2640,6 +2697,7 @@ mod helper_unit_tests {
             connection: String::new(),
             current_job: None,
             keep_awake: None,
+            available_keep_awake: None,
             jobs_completed: 0,
             jobs_failed: 0,
             jobs_canceled: 0,
@@ -2668,6 +2726,34 @@ mod helper_unit_tests {
 #[cfg(test)]
 mod daemon_status_tests {
     use super::*;
+
+    #[test]
+    fn sleep_line_says_plainly_whether_the_mac_can_sleep() {
+        assert!(sleep_line(Some(KeepAwakeState::Held), false).contains("stays awake"));
+        assert!(sleep_line(Some(KeepAwakeState::Held), true).contains("MAY sleep"));
+        assert!(sleep_line(Some(KeepAwakeState::Held), true).contains("battery"));
+        assert!(sleep_line(Some(KeepAwakeState::FailedToAcquire), false).contains("caffeinate"));
+        assert!(sleep_line(None, false).contains("not available"));
+    }
+
+    #[test]
+    fn snapshot_reads_the_available_keep_awake_line() {
+        let dir = scratch_dir("avail");
+        let path = dir.join("daemon-status");
+        let text =
+            full_snapshot().replace("keep_awake=\n", "keep_awake=\navailable_keep_awake=held\n");
+        std::fs::write(&path, text).unwrap();
+        let snap = read_daemon_snapshot_from(&path).unwrap();
+        assert_eq!(snap.available_keep_awake, Some(KeepAwakeState::Held));
+        std::fs::write(&path, full_snapshot()).unwrap();
+        assert_eq!(
+            read_daemon_snapshot_from(&path)
+                .unwrap()
+                .available_keep_awake,
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A complete snapshot in exactly the shape the daemon's writer emits
     /// (updated_at_ms is deliberately the LAST line — the torn-read guard
