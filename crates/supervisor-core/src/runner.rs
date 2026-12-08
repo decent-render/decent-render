@@ -163,6 +163,28 @@ enum RunnerEvent {
         wall_time_ms: u64,
         metrics: Option<JobMetrics>,
     },
+    /// POST-UPLOAD RECEIPT. Emitted the instant the output PUT is durable —
+    /// before metrics, before `done`, before exit.
+    ///
+    /// `done` already existed but rides at the very end of the process and is
+    /// lost if teardown dies: observed 2026-09-15, where a verified
+    /// 48,138-byte still reached R2 and the runner then crashed (Bun bus
+    /// error), so this supervisor saw only a non-zero exit and dispatch
+    /// reported a FAILURE for a render that had completed.
+    ///
+    /// This is deliberately NOT "the object exists". The receipt names the
+    /// job, the attempt and the key, and `run_job_inner` refuses any receipt
+    /// that does not match the assignment it is executing.
+    #[serde(rename_all = "camelCase")]
+    Uploaded {
+        #[serde(deserialize_with = "crate::protocol::non_empty_string")]
+        job_id: String,
+        #[serde(deserialize_with = "crate::protocol::positive_attempt")]
+        attempt: u32,
+        #[serde(deserialize_with = "crate::protocol::non_empty_string")]
+        output_key: String,
+        size_in_bytes: u64,
+    },
     Error {
         message: String,
     },
@@ -877,6 +899,13 @@ async fn run_job_inner(
     };
     let mut lines = BufReader::new(stdout).lines();
     let mut done_metrics: Option<JobMetrics> = None;
+    // Measured, not assumed: if a receipt completes the job without a `done`
+    // envelope, wall_ms must still be a real number rather than a zero.
+    let run_started = std::time::Instant::now();
+    // POST-UPLOAD RECEIPT for THIS job+attempt, or None. At most one: a
+    // second receipt is a protocol violation, not a better answer.
+    let mut upload_receipt: Option<u64> = None;
+    let mut duplicate_receipt = false;
 
     // Armed once, for the whole job: a per-iteration timer would restart on
     // every progress line and cap nothing.
@@ -1002,6 +1031,31 @@ async fn run_job_inner(
                         m.output_size_in_bytes = Some(output_size_in_bytes);
                         done_metrics = Some(m);
                     }
+                    RunnerEvent::Uploaded { job_id, attempt: receipt_attempt, output_key, size_in_bytes } => {
+                        // EVERY binding must hold. A receipt is only evidence
+                        // that THIS attempt of THIS job put THAT key; it is
+                        // never permission to complete something else.
+                        let binds = job_id == assign.job_id
+                            && Some(receipt_attempt) == assign.attempt
+                            && output_key == assign.output_key;
+                        if !binds {
+                            tracing::warn!(
+                                job_id = %assign.job_id,
+                                receipt_job_id = %job_id,
+                                receipt_attempt,
+                                receipt_output_key = %output_key,
+                                "ignoring unbindable upload receipt"
+                            );
+                        } else if upload_receipt.is_some() {
+                            // Two receipts for one attempt means the runner is
+                            // not behaving as contracted; refuse to trust either.
+                            duplicate_receipt = true;
+                            tracing::warn!(job_id = %assign.job_id, "duplicate upload receipt — refusing both");
+                        } else {
+                            tracing::info!(job_id = %assign.job_id, size_in_bytes, "upload receipt");
+                            upload_receipt = Some(size_in_bytes);
+                        }
+                    }
                     RunnerEvent::Error { message } => {
                         // ITEM 4: an `error` event does not imply exit — the
                         // runner may keep running (or keep Chrome running)
@@ -1039,6 +1093,23 @@ async fn run_job_inner(
     drop(workdir);
     tracing::info!(job_id = %assign.job_id, purged = !purged_path.exists(), "workdir purged after runner exit");
     if !status.success() {
+        // The render is finished and durable BEFORE the process tears down.
+        // A crash during teardown must not destroy it. Cancellation is not
+        // checked here: a canceled job never reaches this line, because the
+        // cancel branch terminates the child and returns earlier.
+        if let (Some(size_in_bytes), false) = (upload_receipt, duplicate_receipt) {
+            tracing::warn!(
+                job_id = %assign.job_id,
+                %status,
+                size_in_bytes,
+                "runner exited non-zero AFTER a verified upload — completing on the receipt"
+            );
+            return Ok(done_metrics.unwrap_or(JobMetrics {
+                wall_ms: run_started.elapsed().as_millis() as u64,
+                frames: assign.duration_frames,
+                output_size_in_bytes: Some(size_in_bytes),
+            }));
+        }
         return Err(anyhow!("runner exited with {status}"));
     }
     done_metrics.ok_or_else(|| match stdin_error {
@@ -1346,6 +1417,159 @@ mod tests {
     /// It never reads its stdin — the jobAssign write is buffered, and its
     /// failure is deliberately deferred (and moot: `done` is emitted).
     #[cfg(unix)]
+    /// POST-UPLOAD RECEIPT tests. The defect they pin, from a real incident
+    /// (2026-09-15): a still was rendered, verified and uploaded to R2, the
+    /// runner then crashed during teardown (Bun bus error), and dispatch
+    /// reported a FAILURE for a completed render whose artifact was durable.
+    ///
+    /// The receipt is evidence, not permission: each test below removes one
+    /// binding and asserts the job still fails.
+    async fn run_receipt_case(tag: &str, script: &str, attempt: u32) -> Option<JobCompleteMessage> {
+        let _serial = crate::tests_support::PROCESS_TREE_TESTS.lock().await;
+        let root = unique_worker_root(tag);
+        set_worker_root_for_tests(root.clone());
+        let tarball = make_payload_tarball(script.as_bytes());
+        let sha = sha256_hex(&tarball);
+        let (url, server) = serve_bytes(tarball).await;
+        let job_id = format!("job-{tag}-{}", std::process::id());
+        let assign: JobAssignMessage = serde_json::from_str(&format!(
+            r#"{{"type":"jobAssign","tenant":"driffs","jobId":"{job_id}","attempt":{attempt},"kind":"standard","durationFrames":24,"fps":30,"codec":"h264","bundleSha256":"s","bundleGetUrl":"u","payloadSha256":"{sha}","payloadGetUrl":"{url}","inputPropsGetUrl":"u","assetGetUrls":[],"outputPutUrl":"u","outputKey":"the/assigned/key.png","purgeAfter":true}}"#
+        ))
+        .unwrap();
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let job = tokio::spawn(run_job(
+            assign,
+            cancel_rx,
+            tx,
+            Duration::from_secs(120),
+            u64::MAX / 2,
+        ));
+        let mut completed = None;
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+                .await
+                .expect("run_job stopped emitting frames");
+            match msg {
+                Some(WorkerMessage::JobComplete(c)) => {
+                    completed = Some(c);
+                    break;
+                }
+                Some(WorkerMessage::JobFailed(_)) => break,
+                Some(_) => continue,
+                None => break,
+            }
+        }
+        job.await.expect("run_job task panicked");
+        drop(_cancel_tx);
+        server.abort();
+        completed
+    }
+
+    /// THE INCIDENT: upload durable, then the process dies. The render is
+    /// finished and must be reported as such.
+    #[tokio::test]
+    async fn receipt_completes_job_despite_nonzero_exit() {
+        let script = r#"#!/bin/sh
+echo '{"type":"progress","progress":1.0}'
+echo '{"type":"uploaded","jobId":"__JOB__","attempt":2,"outputKey":"the/assigned/key.png","sizeInBytes":48138}'
+exit 7
+"#;
+        let tag = "rcpt-ok";
+        let job_id = format!("job-{tag}-{}", std::process::id());
+        let complete = run_receipt_case(tag, &script.replace("__JOB__", &job_id), 2).await;
+        let complete = complete.expect("a durable upload must not be reported as a failure");
+        assert_eq!(
+            complete.output_key, "the/assigned/key.png",
+            "the completed key is the ASSIGNMENT's, never the runner's claim"
+        );
+        assert_eq!(
+            complete.metrics.output_size_in_bytes,
+            Some(48138),
+            "the receipt's measured size must reach dispatch"
+        );
+    }
+
+    /// A previous attempt's receipt must never complete a retry.
+    #[tokio::test]
+    async fn receipt_for_a_different_attempt_does_not_complete() {
+        let script = r#"#!/bin/sh
+echo '{"type":"uploaded","jobId":"__JOB__","attempt":1,"outputKey":"the/assigned/key.png","sizeInBytes":10}'
+exit 7
+"#;
+        let tag = "rcpt-attempt";
+        let job_id = format!("job-{tag}-{}", std::process::id());
+        assert!(
+            run_receipt_case(tag, &script.replace("__JOB__", &job_id), 2)
+                .await
+                .is_none(),
+            "attempt 1's receipt must not complete attempt 2"
+        );
+    }
+
+    /// A receipt naming another job must never complete this one.
+    #[tokio::test]
+    async fn receipt_for_a_different_job_does_not_complete() {
+        let script = r#"#!/bin/sh
+echo '{"type":"uploaded","jobId":"some-other-job","attempt":2,"outputKey":"the/assigned/key.png","sizeInBytes":10}'
+exit 7
+"#;
+        assert!(
+            run_receipt_case("rcpt-job", script, 2).await.is_none(),
+            "a foreign jobId must not complete this job"
+        );
+    }
+
+    /// The runner cannot nominate an arbitrary object as its output.
+    #[tokio::test]
+    async fn receipt_with_a_foreign_output_key_does_not_complete() {
+        let script = r#"#!/bin/sh
+echo '{"type":"uploaded","jobId":"__JOB__","attempt":2,"outputKey":"somebody/elses/object.png","sizeInBytes":10}'
+exit 7
+"#;
+        let tag = "rcpt-key";
+        let job_id = format!("job-{tag}-{}", std::process::id());
+        assert!(
+            run_receipt_case(tag, &script.replace("__JOB__", &job_id), 2)
+                .await
+                .is_none(),
+            "a key that is not the assignment's must not complete the job"
+        );
+    }
+
+    /// Two receipts for one attempt is a protocol violation, not a better
+    /// answer: refuse BOTH rather than pick one.
+    #[tokio::test]
+    async fn duplicate_receipts_refuse_to_complete() {
+        let script = r#"#!/bin/sh
+echo '{"type":"uploaded","jobId":"__JOB__","attempt":2,"outputKey":"the/assigned/key.png","sizeInBytes":10}'
+echo '{"type":"uploaded","jobId":"__JOB__","attempt":2,"outputKey":"the/assigned/key.png","sizeInBytes":20}'
+exit 7
+"#;
+        let tag = "rcpt-dup";
+        let job_id = format!("job-{tag}-{}", std::process::id());
+        assert!(
+            run_receipt_case(tag, &script.replace("__JOB__", &job_id), 2)
+                .await
+                .is_none(),
+            "duplicate receipts must not complete the job"
+        );
+    }
+
+    /// REGRESSION GUARD: the pre-existing failure path is untouched where it
+    /// was already right. A crash with no receipt still fails.
+    #[tokio::test]
+    async fn a_crash_without_a_receipt_still_fails() {
+        let script = r#"#!/bin/sh
+echo '{"type":"progress","progress":0.5}'
+exit 7
+"#;
+        assert!(
+            run_receipt_case("rcpt-none", script, 2).await.is_none(),
+            "without a receipt a non-zero exit must still fail"
+        );
+    }
+
     #[tokio::test]
     async fn read_loop_forwards_runner_progress_lines_to_the_wire_untouched() {
         let _serial = crate::tests_support::PROCESS_TREE_TESTS.lock().await;
@@ -1597,6 +1821,7 @@ env
                 RunnerEvent::Progress { .. } => "progress",
                 RunnerEvent::Heartbeat => "heartbeat",
                 RunnerEvent::Done { .. } => "done",
+                RunnerEvent::Uploaded { .. } => "uploaded",
                 RunnerEvent::Error { .. } => "error",
             };
             assert_eq!(

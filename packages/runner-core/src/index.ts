@@ -174,6 +174,26 @@ export async function runRunner<TComposition extends MinimalComposition>(rendere
       binariesDirectory: binariesDirectory(),
       browserExecutable: chrome,
       log: (message) => console.error(message),
+      // POST-UPLOAD RECEIPT: the artifact is durable at this point. Emitting
+      // here rather than waiting for `done` means a crash during teardown
+      // cannot turn a completed render into a reported failure. It binds the
+      // job, attempt and the exact key the supervisor assigned — the
+      // supervisor refuses anything that does not match, and cancellation
+      // always wins over a receipt.
+      onUploaded: ({sizeInBytes}) => {
+        // `attempt` is optional on the assignment. A receipt that cannot name
+        // its attempt cannot be bound to one, and an unbindable receipt must
+        // never complete a job — so emit nothing and leave the pre-existing
+        // exit-status behaviour untouched.
+        if (frame.attempt === undefined) return;
+        writeEvent({
+          type: 'uploaded',
+          jobId: frame.jobId,
+          attempt: frame.attempt,
+          outputKey: frame.outputKey,
+          sizeInBytes,
+        });
+      },
       onProgress: (event) => {
         sawActivity = true;
         // ACCRUED-COST PROTOCOL (F2): forward the raw measurements

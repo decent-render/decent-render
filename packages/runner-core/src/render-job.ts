@@ -97,6 +97,13 @@ export function purgeActiveWorkDir(): void {
 
 type Options = {
   onProgress?: (event: {progress: number; elapsedMs: number; framesSoFar: number}) => void;
+  /**
+   * POST-UPLOAD RECEIPT. Called the instant the output PUT is confirmed
+   * durable — before metrics assembly, before `done`, before exit. The
+   * emitter turns this into the `uploaded` stdout event so a crash during
+   * teardown cannot destroy a render that actually completed.
+   */
+  onUploaded?: (event: {sizeInBytes: number}) => void;
   binariesDirectory?: string | null;
   /** Browser shipped in the payload — see RendererApi.browserExecutable. */
   browserExecutable?: string | null;
@@ -219,8 +226,9 @@ async function putOutputToPresignedUrl(params: {
   outputLocation: string;
   contentType: string;
   outputSize: number;
+  onUploaded?: (event: {sizeInBytes: number}) => void;
 }): Promise<void> {
-  const {outputPutUrl, outputLocation, contentType, outputSize} = params;
+  const {outputPutUrl, outputLocation, contentType, outputSize, onUploaded} = params;
   // STREAM the file as the PUT body — never buffer it. The size cap allows
   // up to 2 GiB of output, and readFileSync would commit that much memory
   // per job (packet 9's OWED). S3-compatible presigned PUTs reject chunked
@@ -265,6 +273,10 @@ async function putOutputToPresignedUrl(params: {
     await discardBody(putBody).catch(() => {});
     throw new Error(`output upload failed: HTTP ${uploaded.status}`);
   }
+  // The bytes are durable HERE. Everything after this point — metrics, the
+  // `done` event, process exit — is teardown, and teardown is exactly what
+  // crashed on 2026-09-15 while the artifact sat complete in R2.
+  onUploaded?.({sizeInBytes: outputSize});
 }
 
 export async function renderJob<TComposition extends MinimalComposition>(
@@ -376,6 +388,7 @@ export async function renderJob<TComposition extends MinimalComposition>(
         outputLocation,
         contentType: 'image/png',
         outputSize,
+        onUploaded: options.onUploaded,
       });
       // One frame, MEASURED as a verified PNG — not the composition's
       // declared duration.
@@ -478,6 +491,7 @@ export async function renderJob<TComposition extends MinimalComposition>(
       outputLocation,
       contentType: assign.codec === 'vp8' ? 'video/webm' : 'video/mp4',
       outputSize,
+      onUploaded: options.onUploaded,
     });
     // `frames` is the MEASURED count from the file, not the composition's
     // declared duration — the whole point of verifying is that the two can

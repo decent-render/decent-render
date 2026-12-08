@@ -48,6 +48,35 @@ pub(crate) fn unit_interval<'de, D: Deserializer<'de>>(deserializer: D) -> Resul
     }
 }
 
+/// A 1-based attempt number. Zero can match no assignment, so a receipt
+/// carrying it could never be bound — refuse it at the boundary rather than
+/// let it travel as a value that silently fails every comparison later.
+/// Mirrors `z.number().int().positive()` in runner-stdout-schema.ts.
+pub(crate) fn positive_attempt<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u32, D::Error> {
+    let v = u32::deserialize(deserializer)?;
+    if v > 0 {
+        Ok(v)
+    } else {
+        Err(D::Error::custom("attempt must be >= 1"))
+    }
+}
+
+/// A non-empty key. An empty string cannot be compared against the
+/// assignment's output_key in any meaningful way.
+/// Mirrors `z.string().min(1)` in runner-stdout-schema.ts.
+pub(crate) fn non_empty_string<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    let v = String::deserialize(deserializer)?;
+    if v.is_empty() {
+        Err(D::Error::custom("must not be empty"))
+    } else {
+        Ok(v)
+    }
+}
+
 // ── Worker → server ─────────────────────────────────────────────────────────
 
 /// Who operates this node.

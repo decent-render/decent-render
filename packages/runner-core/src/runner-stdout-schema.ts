@@ -54,6 +54,28 @@ export const runnerEventSchema = z.discriminatedUnion('type', [
 			})
 			.optional(),
 	}),
+	/**
+	 * POST-UPLOAD RECEIPT. Emitted the instant the output PUT is confirmed
+	 * durable, BEFORE metrics assembly and process exit.
+	 *
+	 * `done` already exists but is emitted at the very end and is lost if the
+	 * process dies during teardown — observed 2026-09-15, where a verified
+	 * 48,138-byte still reached R2 and the runner then crashed (Bun bus
+	 * error), so the supervisor saw only a non-zero exit and dispatch
+	 * reported a failure for a render that had completed.
+	 *
+	 * The receipt is NOT "the object exists": it binds the job, the attempt
+	 * and the exact key the supervisor was told to expect, so a stale
+	 * attempt's object, a foreign key, or an upload after cancellation can
+	 * never complete a job.
+	 */
+	z.object({
+		type: z.literal('uploaded'),
+		jobId: z.string().min(1),
+		attempt: z.number().int().positive(),
+		outputKey: z.string().min(1),
+		sizeInBytes: z.number().int().nonnegative(),
+	}),
 	z.object({
 		type: z.literal('error'),
 		message: z.string().min(1),
