@@ -175,7 +175,11 @@ running daemon within three seconds.
 
 Both paths use the same bounded, verified install channel: Homebrew on macOS,
 the cargo-dist installer on Linux. Dispatch tells the node *that* an update
-exists; it never sends executable bytes. See
+exists; it never sends executable bytes. On macOS the daemon runs `brew` from
+`/opt/homebrew/bin` or `/usr/local/bin`, because launchd gives it no Homebrew
+on PATH. A node installed with 0.0.13 or older must be upgraded by hand once
+(`brew update && brew upgrade decent`, then `decent install`) before
+auto-upgrade works. See
 [`docs/adr/0001-opt-in-node-auto-upgrade.md`](docs/adr/0001-opt-in-node-auto-upgrade.md)
 for the safety model, remaining rollout work, and verification record.
 

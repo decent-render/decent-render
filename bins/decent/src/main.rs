@@ -182,6 +182,100 @@ pub(crate) fn idle_sleep_label(state: Option<KeepAwakeState>) -> &'static str {
     }
 }
 
+/// One plain sentence: can this Mac sleep while the node is available, and
+/// why. `available` is the daemon's while-available guard; `on_battery` is
+/// read by the caller (`pmset -g batt`), because `caffeinate -s` only holds
+/// on mains power.
+pub(crate) fn sleep_line(available: Option<KeepAwakeState>, on_battery: bool) -> String {
+    match available {
+        Some(KeepAwakeState::Held) if on_battery => {
+            "this Mac MAY sleep: it is on battery, and decent keeps it awake only on mains power"
+                .to_string()
+        }
+        Some(KeepAwakeState::Held) => {
+            "this Mac stays awake while the node is available (decent keeps it awake; the display may sleep)"
+                .to_string()
+        }
+        Some(KeepAwakeState::FailedToAcquire) => {
+            "this Mac MAY sleep: decent could not start its keep-awake (/usr/bin/caffeinate) - see `decent logs`"
+                .to_string()
+        }
+        Some(KeepAwakeState::Unavailable) => {
+            "not managed on this platform (servers do not idle-sleep by default)".to_string()
+        }
+        None => "this Mac may sleep: the node is not available right now (paused, offline or stopped)"
+            .to_string(),
+    }
+}
+
+const PAUSE_FILE: &str = "paused";
+
+/// The local availability switch is a file in the config dir: present =
+/// paused on this machine. Read by the running node every 2 s.
+pub(crate) fn is_locally_paused(config_dir: &std::path::Path) -> bool {
+    config_dir.join(PAUSE_FILE).is_file()
+}
+
+pub(crate) fn set_locally_paused(config_dir: &std::path::Path, paused: bool) -> anyhow::Result<()> {
+    let path = config_dir.join(PAUSE_FILE);
+    if paused {
+        std::fs::create_dir_all(config_dir)?;
+        std::fs::write(&path, b"paused\n")?;
+    } else {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// One plain sentence for `decent status` and the TUI.
+pub(crate) fn availability_line(locally_paused: bool, dashboard_paused: bool) -> &'static str {
+    match (locally_paused, dashboard_paused) {
+        (false, false) => "yes — takes jobs",
+        (true, false) => {
+            "paused on this machine — `decent available on` (or `p` in decent tui) resumes"
+        }
+        (false, true) => "paused from the dashboard — resume it on decent-render.farm/devices",
+        (true, true) => "paused here and on the dashboard — both must be switched on",
+    }
+}
+
+/// [`on_battery_power`] at most every 30 s, for surfaces that redraw often
+/// (the TUI), so they do not spawn pmset several times a second.
+pub(crate) fn on_battery_power_cached() -> bool {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(std::time::Instant, bool)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    match *cache {
+        Some((at, value)) if at.elapsed() < std::time::Duration::from_secs(30) => value,
+        _ => {
+            let value = on_battery_power();
+            *cache = Some((std::time::Instant::now(), value));
+            value
+        }
+    }
+}
+
+/// True when macOS reports battery power. Unknown (no pmset, desktop Mac,
+/// Linux) counts as mains.
+pub(crate) fn on_battery_power() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/pmset")
+            .args(["-g", "batt"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("'Battery Power'"))
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// The daemon's live status snapshot, parsed from the `daemon-status` file the
 /// running daemon writes every few seconds. Read by the separate `status`
 /// command so an operator can see connection/job state without the TUI.
@@ -193,6 +287,11 @@ struct DaemonSnapshot {
     /// What the daemon's idle-sleep guard actually did (B-5). `None` = no
     /// guard alive (idle, download phase, or a daemon predating the line).
     keep_awake: Option<KeepAwakeState>,
+    /// The while-available keep-awake (2026-12-08). `None` = not held
+    /// (paused, not registered, or a daemon predating the line).
+    available_keep_awake: Option<KeepAwakeState>,
+    locally_paused: bool,
+    dashboard_paused: bool,
     jobs_completed: u64,
     jobs_failed: u64,
     jobs_canceled: u64,
@@ -252,6 +351,9 @@ fn read_daemon_snapshot_from(path: &std::path::Path) -> Option<DaemonSnapshot> {
         connection: val("connection").to_string(),
         current_job,
         keep_awake: KeepAwakeState::from_token(val("keep_awake")),
+        available_keep_awake: KeepAwakeState::from_token(val("available_keep_awake")),
+        locally_paused: val("locally_paused") == "true",
+        dashboard_paused: val("dashboard_paused") == "true",
         jobs_completed: val("jobs_completed").parse().unwrap_or(0),
         jobs_failed: val("jobs_failed").parse().unwrap_or(0),
         jobs_canceled: val("jobs_canceled").parse().unwrap_or(0),
@@ -360,6 +462,19 @@ enum Command {
             default_value = DEFAULT_DISPATCH_WS
         )]
         dispatch_url: String,
+        /// macOS: install a system service (LaunchDaemon) that starts at boot
+        /// without anyone logged in and survives logout. Asks for the
+        /// administrator password once, in the standard macOS dialog. Also
+        /// turns on "start up after a power failure" on desktop Macs.
+        #[arg(long)]
+        system: bool,
+        /// Internal: the operator the system service runs as (set by the
+        /// unprivileged half of `--system`; under `sudo`, SUDO_USER).
+        #[arg(long, hide = true)]
+        as_user: Option<String>,
+        /// Internal: that operator's home folder.
+        #[arg(long, hide = true)]
+        home: Option<std::path::PathBuf>,
     },
     /// Uninstall the daemon: stops it and removes the unit file.
     Uninstall,
@@ -386,6 +501,15 @@ enum Command {
     AutoUpgrade {
         #[command(subcommand)]
         action: AutoUpgradeCommand,
+    },
+    /// Available for jobs (`on`) or paused (`off`). While available, the node
+    /// takes jobs and keeps the Mac awake on mains power; while paused it stays
+    /// connected, takes no jobs and lets the Mac sleep. A running node picks
+    /// the change up within seconds. The dashboard has its own switch; the
+    /// node is available only when both are on. Without an argument: show it.
+    Available {
+        #[arg(value_enum)]
+        state: Option<OnOff>,
     },
     /// Stop the daemon: the node disconnects from dispatch and stops
     /// rendering, but stays installed. Use `resume` to start it again.
@@ -416,6 +540,12 @@ enum Command {
         #[arg(long, env = "ALLOW_REAL_JOBS", default_value_t = false)]
         allow_real_jobs: bool,
     },
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum OnOff {
+    On,
+    Off,
 }
 
 #[derive(Subcommand)]
@@ -585,6 +715,48 @@ fn upgrade_outcome(
     }
 }
 
+/// Where Homebrew lives when it is not on PATH: Apple Silicon first, then
+/// Intel. The launchd daemon starts with launchd's minimal PATH
+/// (`/usr/bin:/bin:/usr/sbin:/sbin`), so a bare `brew` failed with "No such
+/// file or directory" on every unattended upgrade (Mac-min-1, 0.0.13).
+#[cfg(any(target_os = "macos", test))]
+const BREW_CANDIDATES: [&str; 2] = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"];
+
+/// The `brew` executable: the fixed Homebrew locations first, then each
+/// directory of `path_env`. `is_file` is injected so tests do not depend on
+/// what the machine running them has installed.
+#[cfg(any(target_os = "macos", test))]
+fn find_brew_in(
+    path_env: Option<&std::ffi::OsStr>,
+    is_file: impl Fn(&std::path::Path) -> bool,
+) -> Option<std::path::PathBuf> {
+    let fixed = BREW_CANDIDATES.iter().map(std::path::PathBuf::from);
+    let on_path = path_env
+        .map(|p| {
+            std::env::split_paths(p)
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(|d| d.join("brew"))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    fixed.chain(on_path).find(|c| is_file(c))
+}
+
+#[cfg(target_os = "macos")]
+fn find_brew() -> Option<std::path::PathBuf> {
+    find_brew_in(
+        std::env::var_os("PATH").as_deref(),
+        std::path::Path::is_file,
+    )
+}
+
+/// A `brew` command by absolute path. With no Homebrew found it falls back to
+/// the bare name, so the spawn error still names `brew`.
+#[cfg(target_os = "macos")]
+fn brew_command() -> std::process::Command {
+    std::process::Command::new(find_brew().unwrap_or_else(|| "brew".into()))
+}
+
 /// Version of the binary the NEXT `decent` invocation will run. On macOS
 /// that is Homebrew's opt link (`brew --prefix decent`), which follows the
 /// keg swap; `current_exe` would resolve into the OLD keg, which brew
@@ -593,10 +765,7 @@ fn upgrade_outcome(
 fn installed_version() -> Option<String> {
     #[cfg(target_os = "macos")]
     let exe = {
-        let out = std::process::Command::new("brew")
-            .args(["--prefix", "decent"])
-            .output()
-            .ok()?;
+        let out = brew_command().args(["--prefix", "decent"]).output().ok()?;
         std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()).join("bin/decent")
     };
     #[cfg(not(target_os = "macos"))]
@@ -663,7 +832,13 @@ fn upgrade_binary() -> anyhow::Result<UpgradeOutcome> {
         if latest.as_deref() == Some(before.as_str()) {
             return Ok(UpgradeOutcome::AlreadyCurrent(before));
         }
-        let mut brew = std::process::Command::new("brew");
+        if find_brew().is_none() {
+            anyhow::bail!(
+                "Homebrew not found (looked in {} and on PATH). Install Homebrew or upgrade manually and restart.",
+                BREW_CANDIDATES.join(", ")
+            );
+        }
+        let mut brew = brew_command();
         brew.args(["upgrade", "decent"]);
         match run_bounded(
             &mut brew,
@@ -721,7 +896,7 @@ fn upgrade_binary() -> anyhow::Result<UpgradeOutcome> {
 /// runs `brew upgrade` blind and verifies the binary afterwards).
 #[cfg(target_os = "macos")]
 fn refresh_homebrew_tap() -> Option<String> {
-    let repo = std::process::Command::new("brew")
+    let repo = brew_command()
         .args(["--repository", "decent-render/tap"])
         .output()
         .ok()
@@ -738,7 +913,7 @@ fn refresh_homebrew_tap() -> Option<String> {
     .unwrap_or(false);
     if !pulled {
         // Not a git checkout / offline: let brew do its full update.
-        let mut update = std::process::Command::new("brew");
+        let mut update = brew_command();
         update.args(["update", "--quiet"]);
         let _ = run_bounded(
             &mut update,
@@ -748,6 +923,126 @@ fn refresh_homebrew_tap() -> Option<String> {
     }
     let formula = std::fs::read_to_string(format!("{repo}/Formula/decent.rb")).ok()?;
     parse_formula_version(&formula)
+}
+
+/// `decent install --system`. Run as the operator, it checks the token,
+/// creates the log file as the operator, says what will happen, and asks
+/// for the administrator password once (macOS dialog) to run the root half.
+/// Run as root (that root half, or `sudo decent install --system`), it
+/// writes and loads the LaunchDaemon.
+#[cfg(target_os = "macos")]
+fn install_system_command(
+    dispatch_url: String,
+    as_user: Option<String>,
+    home: Option<std::path::PathBuf>,
+) -> anyhow::Result<()> {
+    // SAFETY: geteuid has no preconditions.
+    let root = unsafe { libc::geteuid() == 0 };
+    let exe = std::env::current_exe()?;
+    if !root {
+        if load_token().is_empty() {
+            anyhow::bail!(
+                "No worker token stored. Run `decent login` first, then `decent install --system`."
+            );
+        }
+        let user = std::env::var("USER")
+            .ok()
+            .filter(|u| !u.is_empty() && u != "root")
+            .ok_or_else(|| {
+                anyhow::anyhow!("Could not tell which user you are (USER is not set).")
+            })?;
+        let home = std::path::PathBuf::from(
+            std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("HOME is not set"))?,
+        );
+        let log_path = service::default_log_path(&token_path()?)?;
+        ensure_private_log_file(&log_path)?;
+        println!("Installing the node as a system service. This will:");
+        println!("  1. remove the login-session agent, if there is one;");
+        println!(
+            "  2. write {} (runs as {user}, starts at boot, no login needed);",
+            service::SYSTEM_PLIST
+        );
+        println!("  3. start it;");
+        println!("  4. turn on \"start up automatically after a power failure\" (desktop Macs).");
+        println!("macOS will ask for an administrator password once.");
+        let argv = vec![
+            exe.display().to_string(),
+            "install".into(),
+            "--system".into(),
+            "--dispatch-url".into(),
+            dispatch_url,
+            "--as-user".into(),
+            user,
+            "--home".into(),
+            home.display().to_string(),
+        ];
+        service::run_as_admin(
+            &argv,
+            "decent wants to install the render node as a system service, so it keeps running without a login.",
+        )?;
+        return Ok(());
+    }
+    // Root half.
+    let user = as_user
+        .or_else(|| std::env::var("SUDO_USER").ok())
+        .filter(|u| !u.is_empty() && u != "root")
+        .ok_or_else(|| {
+            anyhow::anyhow!("Run `decent install --system` as yourself (not as root); it asks for the password.")
+        })?;
+    let home = match home {
+        Some(h) => h,
+        None => home_of(&user)?,
+    };
+    let token = home.join(".config/decent/worker-token");
+    if !token.exists() {
+        anyhow::bail!(
+            "No worker token for {user} at {}. Run `decent login` as {user} first.",
+            token.display()
+        );
+    }
+    let log_path = token.with_file_name("decent.log");
+    let report = service::install_system(
+        &ServiceSpec {
+            exe: exe.clone(),
+            dispatch_url,
+            log_path: log_path.clone(),
+        },
+        &user,
+        &home,
+    )?;
+    println!("Installed the node as a system service.");
+    println!("  binary: {}", exe.display());
+    println!("  unit:   {}", report.unit_path.display());
+    println!("  log:    {}", log_path.display());
+    for note in report.notes {
+        println!("  {note}");
+    }
+    println!("Check it with `decent status` and `decent doctor`.");
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn install_system_command(
+    _dispatch_url: String,
+    _as_user: Option<String>,
+    _home: Option<std::path::PathBuf>,
+) -> anyhow::Result<()> {
+    anyhow::bail!(
+        "`--system` is for macOS. On Linux, `decent install` already runs a systemd unit that survives logout (lingering)."
+    )
+}
+
+/// A user's home folder from the directory service.
+#[cfg(target_os = "macos")]
+fn home_of(user: &str) -> anyhow::Result<std::path::PathBuf> {
+    let out = std::process::Command::new("/usr/bin/dscl")
+        .args([".", "-read", &format!("/Users/{user}"), "NFSHomeDirectory"])
+        .output()?;
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .nth(1)
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| anyhow::anyhow!("Could not find the home folder of {user}"))
 }
 
 /// Resolve the worker token: explicit `--token` / WORKER_TOKEN env wins,
@@ -845,6 +1140,7 @@ fn build_register(token: &str) -> RegisterMessage {
         // allow_real_jobs meant any node with the switch on advertised itself as
         // GPU-capable, so dispatch would send it work it could not render.
         capabilities: detect_capabilities(),
+        last_offline_reason: None,
     }
 }
 
@@ -904,6 +1200,27 @@ async fn main() -> anyhow::Result<()> {
             let (obs, _status_rx, _log_rx) = Observability::channels(SupervisorStatus::default());
             obs.set_allow_real_jobs(allow_real_jobs);
             obs.set_auto_upgrade_enabled(service_managed && auto_upgrade::is_enabled(&config_dir));
+            // The local availability switch (`decent available`, TUI `p`):
+            // a file another invocation may flip at any time.
+            obs.set_locally_paused(is_locally_paused(&config_dir));
+            {
+                let obs_pause = obs.clone();
+                let pause_dir = config_dir.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        let paused = is_locally_paused(&pause_dir);
+                        if paused != obs_pause.locally_paused() {
+                            obs_pause.log(supervisor_core::status::LogLine::info(if paused {
+                                "Paused on this machine: no new jobs; the Mac may sleep".to_string()
+                            } else {
+                                "Available again on this machine".to_string()
+                            }));
+                        }
+                        obs_pause.set_locally_paused(paused);
+                    }
+                });
+            }
             if service_managed {
                 let obs_flag = obs.clone();
                 let flag_dir = config_dir.clone();
@@ -960,6 +1277,14 @@ async fn main() -> anyhow::Result<()> {
                                     .map(|k| k.as_token())
                                     .unwrap_or(""),
                             );
+                            line(
+                                "available_keep_awake",
+                                keepawake::available_state()
+                                    .map(|k| k.as_token())
+                                    .unwrap_or(""),
+                            );
+                            line("locally_paused", &s.locally_paused.to_string());
+                            line("dashboard_paused", &s.dashboard_paused.to_string());
                             line("jobs_completed", &s.jobs_completed.to_string());
                             line("jobs_failed", &s.jobs_failed.to_string());
                             line("jobs_canceled", &s.jobs_canceled.to_string());
@@ -1154,7 +1479,21 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
 
-        Command::Install { dispatch_url } => {
+        Command::Install {
+            dispatch_url,
+            system: true,
+            as_user,
+            home,
+        } => {
+            validate_dispatch_url(&dispatch_url)?;
+            install_system_command(dispatch_url, as_user, home)
+        }
+
+        Command::Install {
+            dispatch_url,
+            system: false,
+            ..
+        } => {
             validate_dispatch_url(&dispatch_url)?;
             // Guard: refuse to install a daemon that would bail-loop with no
             // token (start would exit immediately, launchd would restart it).
@@ -1269,6 +1608,14 @@ async fn main() -> anyhow::Result<()> {
                             idle_sleep_label(s.keep_awake)
                         );
                     }
+                    println!(
+                        "available   : {}",
+                        availability_line(s.locally_paused, s.dashboard_paused)
+                    );
+                    println!(
+                        "sleep       : {}",
+                        sleep_line(s.available_keep_awake, on_battery_power())
+                    );
                     println!(
                         "jobs        : {} done · {} failed · {} canceled",
                         s.jobs_completed, s.jobs_failed, s.jobs_canceled
@@ -1390,6 +1737,34 @@ async fn main() -> anyhow::Result<()> {
                     println!("Could not restart the daemon automatically ({e:#}). Run:");
                     println!("  {}", service::manual_restart_hint());
                 }
+            }
+            Ok(())
+        }
+
+        Command::Available { state } => {
+            let dir = config_dir()?;
+            match state {
+                Some(OnOff::On) => {
+                    set_locally_paused(&dir, false)?;
+                    println!(
+                        "Available: the node takes jobs and keeps this Mac awake on mains power."
+                    );
+                }
+                Some(OnOff::Off) => {
+                    set_locally_paused(&dir, true)?;
+                    println!("Paused: the node stays connected, takes no new jobs, and lets this Mac sleep.");
+                    println!("A job already rendering finishes first.");
+                }
+                None => {}
+            }
+            let snap = read_daemon_snapshot().filter(|s| s.is_fresh());
+            let dashboard_paused = snap.as_ref().is_some_and(|s| s.dashboard_paused);
+            println!(
+                "available   : {}",
+                availability_line(is_locally_paused(&dir), dashboard_paused)
+            );
+            if snap.is_none() {
+                println!("(the node is not running; the switch applies when it starts)");
             }
             Ok(())
         }
@@ -2159,6 +2534,12 @@ async fn run_doctor() -> i32 {
         disk_check(),
         version_check(),
     ];
+    #[cfg(target_os = "macos")]
+    let checks = {
+        let mut checks = checks;
+        checks.extend(unattended_checks(&MacFacts::read()));
+        checks
+    };
     for check in &checks {
         println!("{}", render_check(check));
     }
@@ -2172,6 +2553,205 @@ async fn run_doctor() -> i32 {
     exit_code(&checks)
 }
 
+// ── Unattended-node checks (macOS, 2026-12-08) ───────────────────────────
+//
+// What would have caught the night of KOMMERZ order 1: the node ran as a
+// login-session agent (stopped at logout) and the Mac slept between jobs.
+// Every fact is readable without root; the verdicts are a pure function of
+// the facts so each one is unit-tested.
+
+#[cfg(any(target_os = "macos", test))]
+/// The Mac settings an unattended node depends on.
+#[derive(Debug, Clone, Default)]
+struct MacFacts {
+    /// /Library/LaunchDaemons plist present.
+    system_mode: bool,
+    /// ~/Library/LaunchAgents plist present.
+    agent_installed: bool,
+    /// The daemon's while-available keep-awake, from its status snapshot.
+    available_keep_awake: Option<KeepAwakeState>,
+    /// Minutes until system sleep on mains power (0 = never). None = unknown.
+    ac_sleep_minutes: Option<u32>,
+    /// Automatic logout after inactivity, seconds (0/None = off).
+    autologout_seconds: Option<u64>,
+    /// Automatic login is configured.
+    autologin: bool,
+    /// "Start up after a power failure". None = this Mac has no such setting.
+    autorestart: Option<bool>,
+    /// FileVault on. None = unknown.
+    filevault_on: Option<bool>,
+}
+
+#[cfg(target_os = "macos")]
+impl MacFacts {
+    fn read() -> Self {
+        let run = |cmd: &str, args: &[&str]| -> Option<(bool, String)> {
+            let o = std::process::Command::new(cmd).args(args).output().ok()?;
+            Some((
+                o.status.success(),
+                String::from_utf8_lossy(&o.stdout).into_owned(),
+            ))
+        };
+        let custom = run("/usr/bin/pmset", &["-g", "custom"])
+            .map(|(_, o)| o)
+            .unwrap_or_default();
+        let current = run("/usr/bin/pmset", &["-g"])
+            .map(|(_, o)| o)
+            .unwrap_or_default();
+        let autologout = run(
+            "/usr/bin/defaults",
+            &[
+                "read",
+                "/Library/Preferences/.GlobalPreferences",
+                "com.apple.autologout.AutoLogOutDelay",
+            ],
+        )
+        .filter(|(ok, _)| *ok)
+        .and_then(|(_, o)| o.trim().parse().ok());
+        let autologin = run(
+            "/usr/bin/defaults",
+            &[
+                "read",
+                "/Library/Preferences/com.apple.loginwindow",
+                "autoLoginUser",
+            ],
+        )
+        .is_some_and(|(ok, _)| ok);
+        let filevault =
+            run("/usr/bin/fdesetup", &["status"]).map(|(_, o)| o.contains("FileVault is On"));
+        let agent_installed = std::env::var_os("HOME")
+            .map(|h| {
+                std::path::Path::new(&h)
+                    .join("Library/LaunchAgents/com.decent-render.decent.plist")
+                    .exists()
+            })
+            .unwrap_or(false);
+        MacFacts {
+            system_mode: service::system_installed(),
+            agent_installed,
+            available_keep_awake: read_daemon_snapshot()
+                .filter(|s| s.is_fresh())
+                .and_then(|s| s.available_keep_awake),
+            ac_sleep_minutes: pmset_ac_value(&custom, "sleep"),
+            autologout_seconds: autologout,
+            autologin,
+            autorestart: pmset_value(&current, "autorestart").map(|v| v != 0),
+            filevault_on: filevault,
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+/// `key value` from a `pmset -g` listing (first match).
+fn pmset_value(listing: &str, key: &str) -> Option<u32> {
+    listing.lines().find_map(|l| {
+        let mut it = l.split_whitespace();
+        (it.next()? == key).then(|| it.next()?.parse().ok())?
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+/// `key value` from the "AC Power:" section of `pmset -g custom`.
+fn pmset_ac_value(custom: &str, key: &str) -> Option<u32> {
+    let ac = custom.split("AC Power:").nth(1)?;
+    let section = ac.split("Battery Power:").next().unwrap_or(ac);
+    pmset_value(section, key)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn unattended_checks(f: &MacFacts) -> Vec<Check> {
+    let mut out = Vec::new();
+    let check = |name, level, detail: &str| Check {
+        name,
+        level,
+        detail: detail.to_string(),
+    };
+    // Service mode.
+    out.push(match (f.system_mode, f.agent_installed) {
+        (true, true) => check(
+            "service",
+            Level::Fail,
+            "both a system service and a login-session agent are installed; two nodes would run. Fix: decent install --system (it removes the agent)",
+        ),
+        (true, false) => check(
+            "service",
+            Level::Ok,
+            "system service: starts at boot and keeps running without a login",
+        ),
+        (false, true) => check(
+            "service",
+            Level::Warn,
+            "login-session agent: the node stops when you log out and waits for a login after a restart. Fix: decent install --system",
+        ),
+        (false, false) => check("service", Level::Warn, "not installed. Fix: decent install --system"),
+    });
+    let installed = f.system_mode || f.agent_installed;
+    // Sleep (only meaningful once a node is installed).
+    if installed {
+        out.push(match (f.available_keep_awake, f.ac_sleep_minutes) {
+        (Some(KeepAwakeState::Held), _) => check(
+            "sleep",
+            Level::Ok,
+            "decent keeps this Mac awake while the node is available (mains power; the display may sleep)",
+        ),
+        (_, Some(0)) => check("sleep", Level::Ok, "this Mac never sleeps on mains power"),
+        (Some(KeepAwakeState::FailedToAcquire), _) => check(
+            "sleep",
+            Level::Warn,
+            "decent could not start its keep-awake (/usr/bin/caffeinate), so this Mac may sleep and drop off. See `decent logs`",
+        ),
+        _ => check(
+            "sleep",
+            Level::Warn,
+            "this Mac may sleep right now: the node is not running or not connected, so it holds no keep-awake. Fix: decent resume, then decent status",
+        ),
+    });
+    }
+    // Automatic logout.
+    let logout = f.autologout_seconds.filter(|s| *s > 0);
+    if let Some(secs) = logout {
+        let mins = secs / 60;
+        out.push(if f.system_mode {
+            check(
+                "auto-logout",
+                Level::Ok,
+                &format!("on ({mins} min), but the system service does not need a login"),
+            )
+        } else {
+            check(
+                "auto-logout",
+                Level::Fail,
+                &format!("macOS logs you out after {mins} min of inactivity, which stops the node. Fix: decent install --system (or System Settings > Privacy & Security > Advanced)"),
+            )
+        });
+    }
+    // Automatic login matters only for the agent.
+    if f.agent_installed && !f.system_mode && !f.autologin {
+        out.push(check(
+            "auto-login",
+            Level::Warn,
+            "after a restart the node waits until someone logs in. Fix: decent install --system",
+        ));
+    }
+    // Power cut.
+    if f.autorestart == Some(false) {
+        out.push(check(
+            "power-cut",
+            Level::Warn,
+            "this Mac stays off after a power cut. Fix: decent install --system turns it on (or System Settings > Energy > Start up automatically after a power failure)",
+        ));
+    }
+    // FileVault.
+    if f.filevault_on == Some(true) {
+        out.push(check(
+            "filevault",
+            Level::Warn,
+            "after a restart this Mac waits at the FileVault password screen, and the node does not start until someone types it. For a dedicated node: System Settings > Privacy & Security > FileVault",
+        ));
+    }
+    out
+}
+
 /// The epoch seconds `now` the doctor checks compare against. A fn (not a
 /// frozen value) so it is exactly the clock the production path reads.
 fn now_secs() -> u64 {
@@ -2179,6 +2759,91 @@ fn now_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod unattended_doctor_tests {
+    use super::*;
+
+    fn level(checks: &[Check], name: &str) -> Option<Level> {
+        checks.iter().find(|c| c.name == name).map(|c| c.level)
+    }
+
+    /// Mac-min-1 on the night of KOMMERZ order 1: agent, auto-logout on,
+    /// the Mac free to sleep. Doctor must flag all of it.
+    #[test]
+    fn the_order_1_night_is_caught() {
+        let f = MacFacts {
+            agent_installed: true,
+            ac_sleep_minutes: Some(10),
+            autologout_seconds: Some(3600),
+            autorestart: Some(false),
+            ..Default::default()
+        };
+        let c = unattended_checks(&f);
+        assert_eq!(level(&c, "service"), Some(Level::Warn));
+        assert_eq!(level(&c, "sleep"), Some(Level::Warn));
+        assert_eq!(level(&c, "auto-logout"), Some(Level::Fail));
+        assert_eq!(level(&c, "auto-login"), Some(Level::Warn));
+        assert_eq!(level(&c, "power-cut"), Some(Level::Warn));
+        assert_eq!(exit_code(&c), 1);
+        assert!(c.iter().all(|x| x.level == Level::Ok
+            || x.detail.contains("Fix")
+            || x.detail.contains("decent")));
+    }
+
+    #[test]
+    fn a_system_service_that_keeps_the_mac_awake_is_clean() {
+        let f = MacFacts {
+            system_mode: true,
+            available_keep_awake: Some(KeepAwakeState::Held),
+            ac_sleep_minutes: Some(10),
+            autologout_seconds: Some(3600),
+            autorestart: Some(true),
+            filevault_on: Some(false),
+            ..Default::default()
+        };
+        let c = unattended_checks(&f);
+        assert!(c.iter().all(|x| x.level == Level::Ok), "{c:?}");
+        assert_eq!(
+            level(&c, "auto-login"),
+            None,
+            "a system service needs no login"
+        );
+    }
+
+    #[test]
+    fn duplicates_filevault_and_a_laptop_are_reported() {
+        let f = MacFacts {
+            system_mode: true,
+            agent_installed: true,
+            filevault_on: Some(true),
+            autorestart: None,
+            ..Default::default()
+        };
+        let c = unattended_checks(&f);
+        assert_eq!(level(&c, "service"), Some(Level::Fail));
+        assert_eq!(level(&c, "filevault"), Some(Level::Warn));
+        assert_eq!(level(&c, "power-cut"), None, "laptops have no such setting");
+    }
+
+    #[test]
+    fn a_mac_without_a_node_gets_only_the_install_advice() {
+        let c = unattended_checks(&MacFacts::default());
+        assert_eq!(level(&c, "service"), Some(Level::Warn));
+        assert_eq!(level(&c, "sleep"), None);
+        assert_eq!(level(&c, "auto-login"), None);
+    }
+
+    #[test]
+    fn pmset_listings_are_read() {
+        let custom = "Battery Power:\n sleep                1\n womp 0\nAC Power:\n womp 1\n sleep                0\n";
+        assert_eq!(pmset_ac_value(custom, "sleep"), Some(0));
+        let current = "System-wide power settings:\nCurrently in use:\n autorestart          1\n sleep                1 (sleep prevented by caffeinate)\n";
+        assert_eq!(pmset_value(current, "autorestart"), Some(1));
+        assert_eq!(pmset_value(current, "sleep"), Some(1));
+        assert_eq!(pmset_value(current, "missing"), None);
+    }
 }
 
 #[cfg(test)]
@@ -2595,6 +3260,9 @@ mod helper_unit_tests {
             connection: String::new(),
             current_job: None,
             keep_awake: None,
+            available_keep_awake: None,
+            locally_paused: false,
+            dashboard_paused: false,
             jobs_completed: 0,
             jobs_failed: 0,
             jobs_canceled: 0,
@@ -2623,6 +3291,50 @@ mod helper_unit_tests {
 #[cfg(test)]
 mod daemon_status_tests {
     use super::*;
+
+    #[test]
+    fn sleep_line_says_plainly_whether_the_mac_can_sleep() {
+        assert!(sleep_line(Some(KeepAwakeState::Held), false).contains("stays awake"));
+        assert!(sleep_line(Some(KeepAwakeState::Held), true).contains("MAY sleep"));
+        assert!(sleep_line(Some(KeepAwakeState::Held), true).contains("battery"));
+        assert!(sleep_line(Some(KeepAwakeState::FailedToAcquire), false).contains("caffeinate"));
+        assert!(sleep_line(None, false).contains("not available"));
+    }
+
+    #[test]
+    fn the_local_pause_switch_round_trips_through_its_file() {
+        let dir = scratch_dir("pause");
+        assert!(!is_locally_paused(&dir));
+        set_locally_paused(&dir, true).unwrap();
+        assert!(is_locally_paused(&dir));
+        set_locally_paused(&dir, true).unwrap();
+        set_locally_paused(&dir, false).unwrap();
+        assert!(!is_locally_paused(&dir));
+        set_locally_paused(&dir, false).unwrap(); // idempotent
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(availability_line(false, false).starts_with("yes"));
+        assert!(availability_line(true, false).contains("decent available on"));
+        assert!(availability_line(false, true).contains("dashboard"));
+    }
+
+    #[test]
+    fn snapshot_reads_the_available_keep_awake_line() {
+        let dir = scratch_dir("avail");
+        let path = dir.join("daemon-status");
+        let text =
+            full_snapshot().replace("keep_awake=\n", "keep_awake=\navailable_keep_awake=held\n");
+        std::fs::write(&path, text).unwrap();
+        let snap = read_daemon_snapshot_from(&path).unwrap();
+        assert_eq!(snap.available_keep_awake, Some(KeepAwakeState::Held));
+        std::fs::write(&path, full_snapshot()).unwrap();
+        assert_eq!(
+            read_daemon_snapshot_from(&path)
+                .unwrap()
+                .available_keep_awake,
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A complete snapshot in exactly the shape the daemon's writer emits
     /// (updated_at_ms is deliberately the LAST line — the torn-read guard
@@ -2892,6 +3604,44 @@ mod upgrade_tests {
         assert_eq!(parse_version_word(""), None);
         assert_eq!(version_triplet("rust-10.20.30"), Some([10, 20, 30]));
         assert_eq!(version_triplet("0.0.12garbage"), None);
+    }
+
+    #[test]
+    fn find_brew_prefers_apple_silicon_then_intel_then_path() {
+        use std::path::{Path, PathBuf};
+        let path = std::ffi::OsString::from("/usr/bin:/custom/bin");
+        let only =
+            |want: &'static [&'static str]| move |p: &Path| want.iter().any(|w| p == Path::new(w));
+        // Both fixed locations exist: Apple Silicon wins.
+        assert_eq!(
+            find_brew_in(
+                Some(&path),
+                only(&["/opt/homebrew/bin/brew", "/usr/local/bin/brew"])
+            ),
+            Some(PathBuf::from("/opt/homebrew/bin/brew"))
+        );
+        // Intel Mac: only /usr/local.
+        assert_eq!(
+            find_brew_in(
+                Some(&path),
+                only(&["/usr/local/bin/brew", "/custom/bin/brew"])
+            ),
+            Some(PathBuf::from("/usr/local/bin/brew"))
+        );
+        // Neither fixed location: fall back to PATH, in PATH order.
+        assert_eq!(
+            find_brew_in(Some(&path), only(&["/custom/bin/brew"])),
+            Some(PathBuf::from("/custom/bin/brew"))
+        );
+        // The launchd case: minimal PATH, no PATH at all — fixed path still found.
+        assert_eq!(
+            find_brew_in(None, only(&["/opt/homebrew/bin/brew"])),
+            Some(PathBuf::from("/opt/homebrew/bin/brew"))
+        );
+        // No Homebrew anywhere; an empty PATH entry must not turn into `./brew`.
+        let with_empty = std::ffi::OsString::from(":/usr/bin");
+        assert_eq!(find_brew_in(Some(&with_empty), only(&["brew"])), None);
+        assert_eq!(find_brew_in(None, |_| false), None);
     }
 
     #[test]

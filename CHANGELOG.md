@@ -8,6 +8,53 @@ The format follows Keep a Changelog and semantic versioning.
 
 ## [Unreleased]
 
+### Added
+
+- **Run a Mac node unattended.** On the night of the first KOMMERZ order,
+  Mac-min-1 stopped when the Mac logged out (the node ran as a login-session
+  LaunchAgent) and twice went to sleep between jobs.
+  - `decent install --system` installs the node as a LaunchDaemon that runs
+    as the operator (never root), starts at boot with nobody logged in and
+    survives logout. It asks for the administrator password once in the
+    standard macOS dialog (no terminal `sudo`), removes the old agent and
+    turns on "start up after a power failure" on desktop Macs. `status`,
+    `pause`, `resume`, `restart` and `uninstall` handle both modes.
+  - While the node is available for jobs it keeps the Mac awake on mains
+    power (`caffeinate -s`; the display may sleep). Released when paused,
+    disconnected or stopped. No `pmset` changes needed.
+  - `decent available on|off` (and `p` in `decent tui`): pause the node
+    without disconnecting it. The dashboard can pause it too
+    (`ping.available`, needs the matching dispatch release); the node takes
+    jobs only when both switches are on.
+  - `decent status` prints `available` and `sleep` lines in plain words.
+    `decent doctor` checks the service mode, sleep, automatic logout,
+    automatic login (agent mode only), start-up after a power failure and
+    FileVault, each with its fix.
+  - A node that was asleep says so when it reconnects
+    (`register.lastOfflineReason: "sleep"`), so the dashboard can show why
+    it was offline.
+  Protocol: three additive-optional fields; `PROTOCOL_VERSION` stays 2.
+  Existing nodes: upgrade, then run `decent install --system` once.
+
+### Fixed
+
+- **Auto-upgrade on macOS daemons could not find `brew`.** Under the
+  launchd daemon that `decent install` sets up, `decent auto-upgrade` (and
+  `decent upgrade` run by the daemon) failed with "Could not complete
+  `brew upgrade decent` (No such file or directory (os error 2))": launchd
+  starts the daemon with a PATH that has no Homebrew folder. `decent` now
+  runs `brew` by absolute path (`/opt/homebrew/bin/brew`, then
+  `/usr/local/bin/brew`, then PATH) and says plainly when Homebrew is not
+  found. `decent install` also writes a PATH into the launchd plist
+  (`/opt/homebrew/bin`, `/opt/homebrew/sbin`, `/usr/local/bin`,
+  `/usr/local/sbin`, then the system folders) so other tools resolve under
+  the daemon too. The auto-upgrade safety model (ADR 0001) is unchanged.
+  **Existing nodes:** the brew lookup works as soon as the node runs the new
+  binary; the plist PATH arrives only when the operator runs `decent
+  install` again after upgrading. Because the running 0.0.13 daemon cannot
+  upgrade itself, upgrade such a node once by hand (`brew update && brew
+  upgrade decent`, then `decent install`).
+
 ## [0.0.13] - 2026-09-10
 
 ### Added

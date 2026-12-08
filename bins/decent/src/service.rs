@@ -68,6 +68,8 @@ pub const fn manager_name() -> &'static str {
 }
 
 pub use imp::{install, manual_restart_hint, pause, restart, resume, state, uninstall};
+#[cfg(target_os = "macos")]
+pub use imp::{install_system, run_as_admin, system_installed, SYSTEM_PLIST};
 
 /// One systemd ExecStart argument, double-quoted per systemd.syntax: `\`
 /// and `"` are backslash-escaped inside the quotes, and a literal `%` is
@@ -208,6 +210,203 @@ mod imp {
             .replace('>', "&gt;")
     }
 
+    // ── System mode (2026-12-08): a LaunchDaemon that runs as the operator ──
+    //
+    // A LaunchAgent lives in the user's login session, so a logout (or a
+    // restart without automatic login) stopped Mac-min-1 with 15 jobs
+    // queued. A LaunchDaemon in the system domain starts at boot with
+    // nobody logged in. `UserName` runs it as the operator, never root: the
+    // token in ~/.config/decent/ and `brew` (which refuses root) keep
+    // working. Rendering in a session with no GUI was tested on an M4 Max:
+    // the WebGPU bench composition rendered at full GPU speed in launchd's
+    // Background session.
+
+    /// Where the system-mode plist lives.
+    pub const SYSTEM_PLIST: &str = "/Library/LaunchDaemons/com.decent-render.decent.plist";
+
+    /// True when this machine runs the node as a LaunchDaemon.
+    pub fn system_installed() -> bool {
+        Path::new(SYSTEM_PLIST).exists()
+    }
+
+    /// The LaunchDaemon plist: the agent plist plus `UserName`, `GroupName`
+    /// and `HOME` (launchd does not set HOME for daemons, and the CLI finds
+    /// its token through it).
+    pub(super) fn build_system_plist(
+        exe: &Path,
+        dispatch_url: &str,
+        log_path: &Path,
+        user: &str,
+        home: &Path,
+    ) -> String {
+        let agent = build_plist(exe, dispatch_url, log_path);
+        let with_user = agent.replacen(
+            "    <key>RunAtLoad</key>",
+            &format!(
+                "    <key>UserName</key>\n    <string>{}</string>\n    <key>GroupName</key>\n    <string>staff</string>\n    <key>RunAtLoad</key>",
+                xml_escape(user)
+            ),
+            1,
+        );
+        with_user.replacen(
+            "        <key>PATH</key>",
+            &format!(
+                "        <key>HOME</key>\n        <string>{}</string>\n        <key>PATH</key>",
+                xml_escape(&home.display().to_string())
+            ),
+            1,
+        )
+    }
+
+    fn is_root() -> bool {
+        // SAFETY: geteuid has no preconditions.
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    /// `launchctl print system/<label>`: Some when loaded. Works without
+    /// root (exit 113 = no such service).
+    fn system_print() -> Option<String> {
+        let out = std::process::Command::new("launchctl")
+            .args(["print", &format!("system/{LABEL}")])
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// The running daemon's pid from `launchctl print` (`pid = 123`).
+    pub(super) fn pid_from_print(print: &str) -> Option<i32> {
+        print.lines().find_map(|l| {
+            l.trim()
+                .strip_prefix("pid = ")
+                .and_then(|p| p.trim().parse().ok())
+        })
+    }
+
+    /// One shell word, single-quoted (`it's` becomes `'it'\''s'`).
+    pub(super) fn sh_quote(s: &str) -> String {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
+
+    /// An AppleScript string literal.
+    pub(super) fn applescript_string(s: &str) -> String {
+        format!("\"{}\"", s.replace('\\', r"\\").replace('"', "\\\""))
+    }
+
+    /// Run `argv` as root through the standard macOS administrator dialog
+    /// (`do shell script … with administrator privileges`). No terminal
+    /// sudo; the operator sees the system password prompt once per call.
+    pub fn run_as_admin(argv: &[String], why: &str) -> anyhow::Result<()> {
+        let cmd = argv
+            .iter()
+            .map(|a| sh_quote(a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let script = format!(
+            "do shell script {} with prompt {} with administrator privileges",
+            applescript_string(&cmd),
+            applescript_string(why)
+        );
+        let out = std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", &script])
+            .output()?;
+        if out.status.success() {
+            print!("{}", String::from_utf8_lossy(&out.stdout));
+            Ok(())
+        } else {
+            let err = String::from_utf8_lossy(&out.stderr);
+            if err.contains("-128") {
+                anyhow::bail!("Cancelled at the password dialog. Nothing was changed.");
+            }
+            anyhow::bail!("The administrator step failed: {}", err.trim())
+        }
+    }
+
+    /// The root half of `decent install --system`. Writes the LaunchDaemon,
+    /// removes the operator's LaunchAgent (two nodes must never run), loads
+    /// the daemon, and turns on "start up after a power failure".
+    pub fn install_system(
+        spec: &ServiceSpec,
+        user: &str,
+        home: &Path,
+    ) -> anyhow::Result<InstallReport> {
+        if !is_root() {
+            anyhow::bail!("internal: install_system runs as root (use `decent install --system`).");
+        }
+        let mut notes = Vec::new();
+        let uid = std::process::Command::new("id")
+            .args(["-u", user])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("Unknown user {user}"))?;
+        // The LaunchAgent: unload it from the operator's GUI domain, delete it.
+        let agent = home
+            .join("Library/LaunchAgents")
+            .join(format!("{LABEL}.plist"));
+        let _ = std::process::Command::new("launchctl")
+            .args(["bootout", &format!("gui/{uid}/{LABEL}")])
+            .output();
+        if agent.exists() {
+            std::fs::remove_file(&agent)?;
+            notes.push(format!(
+                "Removed the login-session agent {}",
+                agent.display()
+            ));
+        }
+        let xml = build_system_plist(&spec.exe, &spec.dispatch_url, &spec.log_path, user, home);
+        let _ = std::process::Command::new("launchctl")
+            .args(["bootout", &format!("system/{LABEL}")])
+            .output();
+        let path = Path::new(SYSTEM_PLIST);
+        std::fs::write(path, xml)?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))?;
+        }
+        let boot = std::process::Command::new("launchctl")
+            .args(["bootstrap", "system", SYSTEM_PLIST])
+            .output()?;
+        if !boot.status.success() {
+            anyhow::bail!(
+                "launchctl bootstrap system failed: {}",
+                String::from_utf8_lossy(&boot.stderr).trim()
+            );
+        }
+        // Desktop Macs: come back on after a power cut. Laptops do not offer
+        // the setting; that is reported, not an error.
+        match std::process::Command::new("/usr/bin/pmset")
+            .args(["-a", "autorestart", "1"])
+            .output()
+        {
+            Ok(o) if o.status.success() => {
+                notes.push("Turned on: start up automatically after a power failure.".into())
+            }
+            _ => notes.push(
+                "This Mac has no \"start up after a power failure\" setting (laptops do not)."
+                    .into(),
+            ),
+        }
+        notes.push(format!(
+            "Runs as {user} from boot, with or without a login."
+        ));
+        Ok(InstallReport {
+            unit_path: path.to_path_buf(),
+            notes,
+        })
+    }
+
+    /// PATH for the daemon. launchd starts agents with only
+    /// `/usr/bin:/bin:/usr/sbin:/sbin`, which has no Homebrew: `brew` (and
+    /// anything brew installed) was "No such file or directory" under the
+    /// daemon. Both Homebrew prefixes come first (Apple Silicon, then Intel),
+    /// then the system folders launchd would have given anyway.
+    pub(super) const LAUNCHD_PATH: &str =
+        "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin";
+
     fn build_plist(exe: &Path, dispatch_url: &str, log_path: &Path) -> String {
         let exe_str = exe.to_string_lossy();
         let mut args = String::new();
@@ -246,11 +445,14 @@ mod imp {
     <dict>
         <key>RUST_LOG</key>
         <string>info</string>
+        <key>PATH</key>
+        <string>{path}</string>
     </dict>
 </dict>
 </plist>
 "#,
             label = LABEL,
+            path = LAUNCHD_PATH,
             log = xml_escape(&log_path.display().to_string()),
         )
     }
@@ -264,6 +466,12 @@ mod imp {
     }
 
     pub fn install(spec: &ServiceSpec) -> anyhow::Result<InstallReport> {
+        if system_installed() {
+            anyhow::bail!(
+                "This Mac runs the node as a system service ({SYSTEM_PLIST}). \
+                 Run `decent install --system` to reinstall it, or `decent uninstall` first."
+            );
+        }
         unload_legacy_agent();
         let plist = unit_path()?;
         let xml = build_plist(&spec.exe, &spec.dispatch_url, &spec.log_path);
@@ -336,6 +544,27 @@ mod imp {
     }
 
     pub fn uninstall() -> anyhow::Result<PathBuf> {
+        if system_installed() {
+            if is_root() {
+                let _ = std::process::Command::new("launchctl")
+                    .args(["bootout", &format!("system/{LABEL}")])
+                    .status();
+                std::fs::remove_file(SYSTEM_PLIST)?;
+            } else {
+                run_as_admin(
+                    &[
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        format!(
+                            "launchctl bootout system/{LABEL}; rm -f {}",
+                            sh_quote(SYSTEM_PLIST)
+                        ),
+                    ],
+                    "decent wants to remove the render node system service.",
+                )?;
+            }
+            return Ok(PathBuf::from(SYSTEM_PLIST));
+        }
         let plist = unit_path()?;
         let _ = std::process::Command::new("launchctl")
             .args(["unload", &plist.to_string_lossy()])
@@ -347,6 +576,13 @@ mod imp {
     }
 
     pub fn state() -> DaemonState {
+        if system_installed() {
+            return if system_print().is_some() {
+                DaemonState::Running
+            } else {
+                DaemonState::Paused
+            };
+        }
         let present = unit_path().map(|p| p.exists()).unwrap_or(false);
         // PACKET 40: launchctl listing is MACHINE-GLOBAL — another user's
         // (or a leftover, or this very machine's REAL daemon while testing
@@ -364,6 +600,20 @@ mod imp {
     }
 
     pub fn pause() -> anyhow::Result<bool> {
+        if system_installed() {
+            if system_print().is_none() {
+                return Ok(false);
+            }
+            run_as_admin(
+                &[
+                    "launchctl".into(),
+                    "bootout".into(),
+                    format!("system/{LABEL}"),
+                ],
+                "decent wants to stop the render node system service.",
+            )?;
+            return Ok(true);
+        }
         let plist = unit_path()?;
         if !plist.exists() {
             anyhow::bail!("No launchd agent installed — run `decent install` first.");
@@ -381,6 +631,20 @@ mod imp {
     }
 
     pub fn resume() -> anyhow::Result<()> {
+        if system_installed() {
+            if system_print().is_some() {
+                return Ok(());
+            }
+            return run_as_admin(
+                &[
+                    "launchctl".into(),
+                    "bootstrap".into(),
+                    "system".into(),
+                    SYSTEM_PLIST.into(),
+                ],
+                "decent wants to start the render node system service.",
+            );
+        }
         let plist = unit_path()?;
         if !plist.exists() {
             anyhow::bail!("No launchd agent installed — run `decent install` first.");
@@ -412,6 +676,21 @@ mod imp {
     /// Restart so the new binary is picked up. `Ok(false)` means "not loaded",
     /// which is informational rather than a failure.
     pub fn restart() -> anyhow::Result<bool> {
+        if system_installed() {
+            // The daemon runs as the operator, so the operator may signal
+            // it without root; KeepAlive starts the new binary.
+            let Some(pid) = system_print().as_deref().and_then(pid_from_print) else {
+                return Ok(false);
+            };
+            // SAFETY: plain signal to a pid launchd reported for our label.
+            if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+                anyhow::bail!(
+                    "Could not signal the daemon (pid {pid}): {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            return Ok(true);
+        }
         if !is_loaded() {
             return Ok(false);
         }
@@ -430,6 +709,9 @@ mod imp {
     }
 
     pub fn manual_restart_hint() -> String {
+        if system_installed() {
+            return format!("sudo launchctl kickstart -k system/{LABEL}");
+        }
         format!("launchctl kickstart -k gui/$(id -u)/{LABEL}")
     }
 
@@ -1066,6 +1348,125 @@ mod tests {
         assert!(text.contains("Environment=RUST_LOG=info"), "{text}");
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let _ = text;
+    }
+
+    /// The daemon must find Homebrew: launchd's default PATH has neither
+    /// `/opt/homebrew/bin` nor `/usr/local/bin`, and `decent upgrade` under
+    /// the daemon failed with "No such file or directory" (Mac-min-1, 0.0.13).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_plist_sets_a_path_that_includes_homebrew() {
+        let text = rendered_unit(&spec());
+        let expected = format!(
+            "<key>PATH</key>\n        <string>{}</string>",
+            imp::LAUNCHD_PATH
+        );
+        assert!(text.contains(&expected), "{text}");
+        let dirs: Vec<&str> = imp::LAUNCHD_PATH.split(':').collect();
+        for dir in [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
+        ] {
+            assert!(
+                dirs.contains(&dir),
+                "{dir} missing from {}",
+                imp::LAUNCHD_PATH
+            );
+        }
+        // Apple Silicon Homebrew before Intel, both before the system folders.
+        let pos = |d: &str| dirs.iter().position(|x| *x == d).unwrap();
+        assert!(pos("/opt/homebrew/bin") < pos("/usr/local/bin"));
+        assert!(pos("/usr/local/bin") < pos("/usr/bin"));
+        // The value lands inside EnvironmentVariables, so the plist stays valid
+        // and still sets RUST_LOG.
+        let env = text
+            .split("<key>EnvironmentVariables</key>")
+            .nth(1)
+            .unwrap();
+        assert!(env.contains("<key>RUST_LOG</key>") && env.contains("<key>PATH</key>"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_plist_runs_as_the_operator_with_home_and_path() {
+        let s = spec();
+        let text = imp::build_system_plist(
+            &s.exe,
+            &s.dispatch_url,
+            &s.log_path,
+            "ray&co",
+            std::path::Path::new("/Users/ray"),
+        );
+        assert!(
+            text.contains("<key>UserName</key>\n    <string>ray&amp;co</string>"),
+            "{text}"
+        );
+        assert!(
+            text.contains("<key>GroupName</key>\n    <string>staff</string>"),
+            "{text}"
+        );
+        assert!(
+            text.contains("<key>HOME</key>\n        <string>/Users/ray</string>"),
+            "{text}"
+        );
+        assert!(text.contains(&format!("<string>{}</string>", imp::LAUNCHD_PATH)));
+        assert!(text.contains("<key>KeepAlive</key>") && text.contains("<key>RunAtLoad</key>"));
+        assert!(text.contains("<string>--allow-real-jobs</string>"));
+        // A valid plist: plutil ships with every Mac.
+        let dir = std::env::temp_dir().join(format!("sysplist-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("p.plist");
+        std::fs::write(&f, &text).unwrap();
+        let lint = std::process::Command::new("plutil")
+            .arg("-lint")
+            .arg(&f)
+            .output()
+            .unwrap();
+        assert!(
+            lint.status.success(),
+            "{}",
+            String::from_utf8_lossy(&lint.stdout)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn admin_command_quoting_survives_quotes_and_spaces() {
+        assert_eq!(imp::sh_quote("a b"), "'a b'");
+        assert_eq!(imp::sh_quote("it's"), r"'it'\''s'");
+        assert_eq!(
+            imp::applescript_string(r#"say "hi" \ ok"#),
+            r#""say \"hi\" \\ ok""#
+        );
+        // Through a real shell, every word arrives unchanged.
+        let words = ["/path with space/decent", "it's", "--x=\"q\""];
+        let cmd = words
+            .iter()
+            .map(|w| imp::sh_quote(w))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("printf '%s\\n' {cmd}")])
+            .output()
+            .unwrap();
+        let got: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(got, words);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pid_is_read_from_launchctl_print() {
+        let print = "system/com.decent-render.decent = {\n\tstate = running\n\tpid = 4242\n}";
+        assert_eq!(imp::pid_from_print(print), Some(4242));
+        assert_eq!(imp::pid_from_print("state = not running"), None);
     }
 
     /// macOS label is the identity launchctl addresses the agent by; the

@@ -155,3 +155,22 @@ describe('public API schemas', () => {
     expect(bundleUploadRequestSchema.parse({sha256: 'a'.repeat(64), remotionVersion: '4.0.349', sizeBytes: 123}).sha256).toHaveLength(64);
   });
 });
+
+describe('enqueue warnings (2026-12-08)', () => {
+  const base = {renderId: 'r1', status: 'pending', taskId: 't1', creditsReserved: 5};
+  it('an answer without warnings still parses (older dispatch)', () => {
+    expect(enqueueRenderResponseSchema.parse(base).warnings).toBeUndefined();
+  });
+  it('the no-webhook warning parses', () => {
+    const parsed = enqueueRenderResponseSchema.parse({
+      ...base,
+      warnings: [{code: 'no_active_webhook_endpoint', message: 'No active webhook endpoint.'}],
+    });
+    expect(parsed.warnings?.[0]?.code).toBe('no_active_webhook_endpoint');
+  });
+  it('an unknown warning code is rejected', () => {
+    expect(() =>
+      enqueueRenderResponseSchema.parse({...base, warnings: [{code: 'mystery', message: 'x'}]}),
+    ).toThrow();
+  });
+});

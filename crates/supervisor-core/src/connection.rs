@@ -418,6 +418,76 @@ fn frame_is_for(
 /// until the render tree is dead and the workdir purged.
 ///
 /// `run()` (below) calls this in a loop when `config.reconnect` is set.
+/// Sleep detection (2026-12-08). `std::time::Instant` on macOS does not
+/// advance while the Mac sleeps; the wall clock does. A wall-clock step
+/// much larger than the monotonic step between two observations means the
+/// machine was asleep in between.
+pub(crate) mod sleep_watch {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant, SystemTime};
+
+    /// A gap below this is clock noise or an NTP step, not sleep.
+    pub(crate) const SLEEP_GAP: Duration = Duration::from_secs(30);
+
+    static LAST: Mutex<Option<(Instant, SystemTime)>> = Mutex::new(None);
+
+    /// Pure core: did the machine sleep between `then` and `now`?
+    pub(crate) fn slept_between(then: (Instant, SystemTime), now: (Instant, SystemTime)) -> bool {
+        let mono = now.0.saturating_duration_since(then.0);
+        let wall = now.1.duration_since(then.1).unwrap_or(Duration::ZERO);
+        wall.saturating_sub(mono) > SLEEP_GAP
+    }
+
+    /// Record "alive now"; true when the machine slept since the last touch.
+    pub(crate) fn touch() -> bool {
+        let now = (Instant::now(), SystemTime::now());
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let slept = last.is_some_and(|then| slept_between(then, now));
+        *last = Some(now);
+        slept
+    }
+
+    /// For the reconnect register: did the machine sleep since the last
+    /// touch (without recording a new one)?
+    pub(crate) fn slept_since_last_touch() -> bool {
+        let now = (Instant::now(), SystemTime::now());
+        LAST.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|then| slept_between(then, now))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_wall_clock_jump_beyond_the_monotonic_clock_is_sleep() {
+            let i = Instant::now();
+            let w = SystemTime::now();
+            // 10 s awake: both clocks moved 10 s.
+            assert!(!slept_between(
+                (i, w),
+                (i + Duration::from_secs(10), w + Duration::from_secs(10))
+            ));
+            // Asleep 40 min: monotonic 5 s, wall 40 min.
+            assert!(slept_between(
+                (i, w),
+                (i + Duration::from_secs(5), w + Duration::from_secs(2400))
+            ));
+            // A 20 s NTP step forward is not sleep.
+            assert!(!slept_between(
+                (i, w),
+                (i + Duration::from_secs(5), w + Duration::from_secs(25))
+            ));
+            // Wall clock stepped BACK: never sleep.
+            assert!(!slept_between(
+                (i, w + Duration::from_secs(100)),
+                (i + Duration::from_secs(5), w)
+            ));
+        }
+    }
+}
+
 async fn run_session(
     config: &ConnectionConfig,
     request: &tokio_tungstenite::tungstenite::handshake::client::Request,
@@ -650,6 +720,16 @@ async fn run_session(
     }
 
     obs.update_status(|s| s.connection = ConnectionState::Registered);
+    // Registered and not paused = available for jobs: keep the Mac out of
+    // system sleep (mains power only). Reconciled every second by
+    // `availability_tick`; dropped on every return path of run_session, so a
+    // disconnected, paused or stopped node lets the Mac sleep.
+    let mut available_keep_awake: Option<crate::keepawake::AvailableKeepAwake> = obs
+        .is_available()
+        .then(crate::keepawake::AvailableKeepAwake::acquire);
+    let mut availability_tick = tokio::time::interval(Duration::from_secs(1));
+    availability_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    sleep_watch::touch();
     obs.log(LogLine::info(format!(
         "Registered as {} ({:?})",
         register.chip, register.platform
@@ -808,6 +888,26 @@ async fn run_session(
                 drain_in_flight_jobs(&mut in_flight, &mut draining, pending_cancel_acks).await;
                 return Ok(Disconnect::Shutdown);
             }
+            _ = availability_tick.tick() => {
+                if sleep_watch::touch() {
+                    // The Mac slept while this socket looked open. Dispatch
+                    // has marked the node offline meanwhile; reconnect so the
+                    // fresh register says why and both sides resync.
+                    tracing::info!("the Mac slept — reconnecting");
+                    obs.log(LogLine::info("This Mac was asleep — reconnecting".to_string()));
+                    sink.send(Message::Close(None)).await.ok();
+                    obs.update_status(|s| s.connection = ConnectionState::Disconnected);
+                    drain_in_flight_jobs(&mut in_flight, &mut draining, pending_cancel_acks).await;
+                    return Ok(Disconnect::Abnormal);
+                }
+                match (obs.is_available(), available_keep_awake.is_some()) {
+                    (true, false) => {
+                        available_keep_awake = Some(crate::keepawake::AvailableKeepAwake::acquire());
+                    }
+                    (false, true) => available_keep_awake = None,
+                    _ => {}
+                }
+            }
             _ = auto_upgrade_tick.tick(), if config.auto_upgrade.is_some() => {
                 let idle = in_flight.is_none()
                     && draining.iter().all(|job| job.handle.is_finished());
@@ -858,6 +958,7 @@ async fn run_session(
                 let msg = WorkerMessage::Heartbeat(HeartbeatMessage {
                     tenant: register.tenant.clone(),
                     current_job_count,
+                    available: Some(!obs.locally_paused()),
                 });
                 if sink.send(Message::Text(send(msg))).await.is_err() {
                     // PACKET 5: the socket died with a job still in flight —
@@ -1075,6 +1176,22 @@ async fn run_session(
                                 log_server_message(&msg, obs.allows_real_jobs());
                                 match msg {
                                     ServerMessage::JobAssign(assign) => {
+                                        if !obs.is_available() {
+                                            // Paused here or on the dashboard; dispatch
+                                            // may not have seen the switch yet.
+                                            tracing::warn!(job_id = %assign.job_id, "refusing jobAssign; node is paused");
+                                            obs.log(LogLine::warn(format!(
+                                                "Job {} assigned but refused — this node is paused",
+                                                assign.job_id
+                                            )));
+                                            let _ = worker_tx.send(WorkerMessage::JobRejected(JobRejectedMessage {
+                                                tenant: assign.tenant.clone(),
+                                                job_id: assign.job_id.clone(),
+                                                attempt: assign.attempt,
+                                                reason: RejectReason::NotAccepting,
+                                            }));
+                                            continue;
+                                        }
                                         if !obs.allows_real_jobs() {
                                             tracing::warn!(job_id = %assign.job_id, "refusing jobAssign; allow_real_jobs is OFF");
                                             obs.log(LogLine::warn(format!(
@@ -1254,6 +1371,18 @@ async fn run_session(
                                         }
                                     }
                                     ServerMessage::Cancel(_) => {}
+                                    ServerMessage::Ping(p) => {
+                                        if let Some(available) = p.available {
+                                            if obs.dashboard_paused() == available {
+                                                obs.log(LogLine::info(if available {
+                                                    "Resumed from the dashboard".to_string()
+                                                } else {
+                                                    "Paused from the dashboard".to_string()
+                                                }));
+                                            }
+                                            obs.set_dashboard_paused(!available);
+                                        }
+                                    }
                                     ServerMessage::UpdateAvailable(u) => {
                                         let version = u.supervisor_version.clone();
                                         obs.update_status(|s| {
@@ -1261,7 +1390,6 @@ async fn run_session(
                                         });
                                         auto_upgrade_gate.announce(version);
                                     }
-                                    _ => {}
                                 }
                             }
                             Err(e) => log_unparseable_server_frame(&e, &text),
@@ -1510,10 +1638,15 @@ pub async fn run_until_exit(
 
     loop {
         let session_start = std::time::Instant::now();
+        // A reconnect after sleep says so in its register (2026-12-08).
+        let mut this_register = register.clone();
+        if sleep_watch::slept_since_last_touch() {
+            this_register.last_offline_reason = Some(crate::protocol::OfflineReason::Sleep);
+        }
         match run_session(
             config,
             &request,
-            register,
+            &this_register,
             obs,
             &mut shutdown,
             &mut last_protected,

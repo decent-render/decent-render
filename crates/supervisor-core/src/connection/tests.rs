@@ -108,6 +108,7 @@ fn test_register() -> RegisterMessage {
             os: None,
             arch: None,
         },
+        last_offline_reason: None,
     }
 }
 
@@ -1917,6 +1918,91 @@ async fn rejects_with_reason_and_attempt_when_not_accepting() {
     assert_eq!(rejection["attempt"], 3);
     assert_eq!(rejection["reason"], "not-accepting");
     assert_eq!(rejection["tenant"], "driffs");
+}
+
+/// 2026-12-08: paused from the dashboard (`ping.available: false`), the node
+/// refuses a jobAssign even with real jobs on, and remembers the switch.
+#[tokio::test]
+async fn a_dashboard_pause_refuses_jobs_and_is_remembered() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = fast_config(port);
+    let register = test_register();
+    let obs = Observability::default();
+    obs.set_allow_real_jobs(true);
+    let obs_client = obs.clone();
+
+    let client =
+        tokio::spawn(async move { run(&config, &register, &obs_client, never_shutdown()).await });
+
+    let (mut ws, _uri) = accept_ws(&listener).await;
+    let _register = next_text(&mut ws).await;
+    ws.send(Message::Text(
+        r#"{"type":"ping","tenant":"driffs","available":false}"#.into(),
+    ))
+    .await
+    .unwrap();
+    ws.send(Message::Text(
+			r#"{"type":"jobAssign","tenant":"driffs","jobId":"job-paused","attempt":1,"kind":"gpu","durationFrames":10,"fps":30,"codec":"h264","bundleSha256":"s","bundleGetUrl":"u","payloadSha256":"p","payloadGetUrl":"u","inputPropsGetUrl":"u","assetGetUrls":[],"outputPutUrl":"u","outputKey":"k","purgeAfter":true}"#.into(),
+		))
+		.await
+		.unwrap();
+
+    let mut rejection = None;
+    let mut accepted = false;
+    while let Some(Ok(frame)) = ws.next().await {
+        if let Message::Text(t) = frame {
+            let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+            if v["type"] == "jobRejected" {
+                rejection = Some(v);
+            } else if v["type"] == "jobAccepted" {
+                accepted = true;
+            }
+        }
+    }
+    client.await.unwrap().expect("clean exit");
+
+    assert!(!accepted, "a paused node must not accept");
+    let rejection = rejection.expect("a jobRejected frame");
+    assert_eq!(rejection["jobId"], "job-paused");
+    assert_eq!(rejection["reason"], "not-accepting");
+    assert!(obs.dashboard_paused());
+    assert!(!obs.is_available());
+}
+
+/// The local switch (TUI `p`, `decent available off`) travels on every
+/// heartbeat as `available`, so dispatch stops assigning.
+#[tokio::test]
+async fn heartbeats_carry_the_local_switch() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = fast_config(port);
+    let register = test_register();
+    let obs = Observability::default();
+    obs.set_locally_paused(true);
+    let obs_client = obs.clone();
+
+    let client =
+        tokio::spawn(async move { run(&config, &register, &obs_client, never_shutdown()).await });
+
+    let (mut ws, _uri) = accept_ws(&listener).await;
+    let _register = next_text(&mut ws).await;
+    let mut heartbeats = Vec::new();
+    while let Some(Ok(frame)) = ws.next().await {
+        if let Message::Text(t) = frame {
+            let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+            if v["type"] == "heartbeat" {
+                heartbeats.push(v);
+            }
+        }
+    }
+    client.await.unwrap().expect("clean exit");
+
+    assert!(!heartbeats.is_empty());
+    assert!(
+        heartbeats.iter().all(|h| h["available"] == false),
+        "{heartbeats:?}"
+    );
 }
 
 #[tokio::test]

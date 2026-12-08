@@ -34,8 +34,8 @@ cargo fmt --all -- --check
 cargo clippy -p supervisor-core -p decent --all-targets --all-features -- -D warnings
 cargo test -p supervisor-core -p decent
 cargo build -p decent
-./target/debug/decent-node --version
-./target/debug/decent-node --help >/dev/null
+./target/debug/decent --version
+./target/debug/decent --help >/dev/null
 ```
 
 Protocol:
