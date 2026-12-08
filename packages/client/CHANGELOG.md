@@ -1,7 +1,28 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 — unreleased
 
+- **Output destination** (2026-12-08): the caller names where the finished
+  file lands; the farm stores no video. `enqueueRenderRequestSchema` gains an
+  OPTIONAL `output: {uploadUrl, checkUrl}` (https-only, max 2048 chars each):
+  a presigned PUT the node writes with one plain PUT (`content-type` +
+  `content-length` only, so sign SignedHeaders=host + UNSIGNED-PAYLOAD), and a
+  presigned GET dispatch reads with `Range: bytes=0-0` to confirm size.
+  `renderMediaOnFarm` and `renderStillOnFarm` take `output` and pass it
+  through. Complete status: `outputUrl` is now nullable and an OPTIONAL
+  `outputDelivered: boolean` is added (true ⇒ the file went to the caller's
+  storage and `outputUrl` is null). Results: `outputUrl` / `url` are
+  `string | null` and carry `outputDelivered` (absent on the wire reads as
+  false). A complete status with neither a URL nor a delivery throws
+  `OUTPUT_MISSING` (client kind). `renderStillOnFarm` still requires the
+  measured size.
+- **`s3Destination({endpoint, bucket, key, accessKeyId, secretAccessKey,
+  region?, expiresInSeconds?, forcePathStyle?, now?})`** → `{uploadUrl,
+  checkUrl}`: signs both links locally (AWS SigV4 query signing over Web
+  Crypto — Node, Bun, Workers; no new dependency). Storage keys never leave
+  the caller's process. Region defaults to `auto`, expiry to 24 h (capped at
+  7 days), path style by default. Verified against the AWS S3 SigV4
+  presigned-URL example.
 - **Enqueue warnings** (2026-12-08): `enqueueRenderResponseSchema` gains an
   OPTIONAL `warnings: [{code, message}]`. One code today:
   `no_active_webhook_endpoint` — the workspace has no active webhook

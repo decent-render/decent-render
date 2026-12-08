@@ -22,6 +22,31 @@ export const stillDirectiveSchema = z.object({
 });
 export type StillDirective = z.infer<typeof stillDirectiveSchema>;
 
+/**
+ * OUTPUT DESTINATION — the caller names where the finished file lands (like
+ * Remotion Lambda's `outName` + `s3OutputProvider`). The farm stores no
+ * video and never sees storage keys: the caller hands over two presigned
+ * links for exactly one object in its own bucket.
+ *
+ * - `uploadUrl`: presigned PUT. The node does ONE plain PUT carrying only
+ *   `content-type` (video/mp4, video/webm or image/png) and `content-length`,
+ *   so sign it with SignedHeaders=host and UNSIGNED-PAYLOAD.
+ * - `checkUrl`: presigned GET for the same object. Dispatch calls it with
+ *   `Range: bytes=0-0` to confirm the file exists and read its size.
+ *
+ * Both https-only, at most 2048 chars. `s3Destination()` signs both.
+ */
+const presignedHttpsUrlSchema = z
+  .string()
+  .max(2048)
+  .url()
+  .refine((value) => value.startsWith('https://'), {message: 'must be an https:// URL'});
+export const outputDestinationSchema = z.object({
+  uploadUrl: presignedHttpsUrlSchema,
+  checkUrl: presignedHttpsUrlSchema,
+});
+export type OutputDestinationRequest = z.infer<typeof outputDestinationSchema>;
+
 export const enqueueRenderRequestSchema = z
   .object({
   bundleSha256: sha256Schema,
@@ -48,6 +73,10 @@ export const enqueueRenderRequestSchema = z
   // `still-f<frame>.png`. codec still defaults and is carried but is INERT
   // for stills (the wire/runner branch on `still`, not on codec).
   still: stillDirectiveSchema.optional(),
+  // OUTPUT DESTINATION: absent ⇒ the farm keeps today's behaviour (its own
+  // short-lived outputUrl). Present ⇒ the node PUTs into the caller's bucket
+  // and the complete status carries outputDelivered: true, outputUrl: null.
+  output: outputDestinationSchema.optional(),
   })
   // Cross-field bound, ON the schema: the SAME schema is the dispatch front
   // door's validator (apps/dispatch/src/api.ts), so a still outside the
@@ -123,7 +152,17 @@ const nonCompleteStatus = renderStatusBase.extend({
 const completeStatus = renderStatusBase.extend({
   status: z.literal('complete'),
   progress: z.literal(1),
-  outputUrl: z.string().url(),
+  /**
+   * Farm-hosted short-lived link to the output. NULL when the output was
+   * delivered to the caller's own storage (`outputDelivered: true`).
+   */
+  outputUrl: z.string().url().nullable(),
+  /**
+   * True when the file went to the caller's storage (the enqueue `output`
+   * destination); outputUrl is then null. Optional: absent on dispatches
+   * predating output destinations — read absent as false.
+   */
+  outputDelivered: z.boolean().optional(),
   // packet-48 OWED: rows completed before measured settlement existed
   // (pre-migration-0016) settle nothing — null, not zero.
   creditsSettled: z.number().int().nonnegative().nullable(),
