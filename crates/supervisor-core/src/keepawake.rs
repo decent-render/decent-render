@@ -280,8 +280,21 @@ impl Drop for JobKeepAwake {
                 // A failed acquire is over too. Saturate at zero so a guard
                 // built directly in a test (never counted) cannot push the
                 // counter negative and mask a later real failure.
-                let _ = FAILED_GUARDS
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| Some((n - 1).max(0)));
+                // Compare-and-swap loop rather than `fetch_update`, which
+                // newer stable Rust deprecates (CI's macOS clippy -D warnings).
+                let mut current = FAILED_GUARDS.load(Ordering::SeqCst);
+                loop {
+                    let next = (current - 1).max(0);
+                    match FAILED_GUARDS.compare_exchange_weak(
+                        current,
+                        next,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => current = actual,
+                    }
+                }
             }
         }
     }
