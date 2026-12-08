@@ -45,6 +45,13 @@ hosting = "github"
 # headers, which killed the first v0.0.8 release run (32601441473).
 precise-builds = true
 
+# GitHub retired the macos-14 runner image that cargo-dist 0.32 picks for
+# Apple Silicon by default: the v0.0.14 release run (48012879770) had its
+# aarch64-apple-darwin build cancelled with "The configuration
+# 'macos-14-arm64-us-default' is not supported". Pin a supported image.
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
+
 # cargo-dist owns .github/workflows/release.yml. Pin its generated action
 # references through the supported generator config rather than hand-editing.
 [dist.github-action-commits]
