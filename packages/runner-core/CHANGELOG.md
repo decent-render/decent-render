@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Upload only to public hosts**: the output upload link may now come from a
+  tenant (the farm's "caller names where the file lands"). Before the PUT the
+  runner checks the link is https and its host resolves only to public
+  addresses, and the PUT never follows redirects, so a link cannot aim an
+  operator's Mac at its own home or office network. Errors never contain the
+  link. `DECENT_RENDER_ALLOW_LOCAL_UPLOAD=1` lifts the rule for tests and
+  local stacks that upload to 127.0.0.1.
+
 - **R2 legacy cut (0.2.0)**: `jobAssign.codec` arrives as `Codec | undefined`
   (protocol 0.2.0 made it optional so still jobs omit it). The video branch
   is unchanged — the wire's cross-field bound guarantees a codec on every
