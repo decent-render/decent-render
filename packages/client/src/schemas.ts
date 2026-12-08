@@ -59,11 +59,25 @@ export const enqueueRenderRequestSchema = z
   });
 export type EnqueueRenderRequest = z.infer<typeof enqueueRenderRequestSchema>;
 
+/**
+ * Advisory notes on an accepted render (2026-12-08). Today one code:
+ * `no_active_webhook_endpoint` — the workspace has no active webhook
+ * endpoint, so this render's result will NOT be delivered by webhook (poll
+ * GET /api/v1/renders/:id instead). Optional: absent means nothing to say,
+ * and older dispatches never send it.
+ */
+export const enqueueWarningSchema = z.object({
+  code: z.enum(['no_active_webhook_endpoint']),
+  message: z.string(),
+});
+export type EnqueueWarning = z.infer<typeof enqueueWarningSchema>;
+
 export const enqueueRenderResponseSchema = z.object({
   renderId: z.string(),
   status: z.literal('pending'),
   taskId: z.string(),
   creditsReserved: z.number().int().nonnegative(),
+  warnings: z.array(enqueueWarningSchema).optional(),
 });
 export type EnqueueRenderResponse = z.infer<typeof enqueueRenderResponseSchema>;
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **Enqueue warnings** (2026-12-08): `enqueueRenderResponseSchema` gains an
+  OPTIONAL `warnings: [{code, message}]`. One code today:
+  `no_active_webhook_endpoint` — the workspace has no active webhook
+  endpoint, so the render's result will not arrive by webhook (poll
+  `GET /api/v1/renders/:id`). Absent on older dispatches; older clients
+  ignore it.
+
 ## 0.5.0 — unreleased
 
 - **R2 legacy cut**: the R1 deploy-window hedges are gone — complete status
