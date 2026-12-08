@@ -128,6 +128,13 @@ fn run_loop(
                 }
                 return Ok(());
             }
+            // `p`: pause or resume this node (the same switch as
+            // `decent available off|on`; the node applies it within 2 s).
+            if key.code == KeyCode::Char('p') {
+                if let Ok(dir) = crate::config_dir() {
+                    let _ = crate::set_locally_paused(&dir, !status.locally_paused);
+                }
+            }
         }
     }
 }
@@ -219,6 +226,23 @@ fn draw_status_panel(frame: &mut Frame, area: Rect, status: &SupervisorStatus) {
             } else {
                 Color::DarkGray
             },
+        ),
+        kv(
+            "available",
+            crate::availability_line(status.locally_paused, status.dashboard_paused),
+            if status.locally_paused || status.dashboard_paused {
+                Color::Yellow
+            } else {
+                Color::Green
+            },
+        ),
+        kv(
+            "sleep",
+            crate::sleep_line(
+                supervisor_core::keepawake::available_state(),
+                crate::on_battery_power_cached(),
+            ),
+            Color::DarkGray,
         ),
         kv(
             "chip",
@@ -370,7 +394,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, status: &SupervisorStatus) {
     };
     let line = Line::from(vec![
         Span::styled(
-            format!(" q/Esc quit  ·  Ctrl-C quit{real}  ·  "),
+            format!(" q/Esc quit  ·  p pause/resume  ·  Ctrl-C quit{real}  ·  "),
             Style::default().fg(Color::DarkGray),
         ),
         Span::styled(update, Style::default().fg(update_color)),

@@ -101,6 +101,21 @@ pub struct RegisterMessage {
     pub supervisor_version: String,
     pub payload_version: String,
     pub capabilities: Capabilities,
+    /// Why the node was away before this register, when the node knows
+    /// (2026-12-08). `sleep` = the Mac was asleep: its wall clock moved
+    /// further than its monotonic clock while disconnected. Lets the
+    /// dashboard say "offline (Mac slept)". Additive-optional, no version
+    /// bump.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_offline_reason: Option<OfflineReason>,
+}
+
+/// `register.lastOfflineReason`. Closed set; an unknown value is a parse
+/// error on both sides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OfflineReason {
+    Sleep,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -108,6 +123,12 @@ pub struct RegisterMessage {
 pub struct HeartbeatMessage {
     pub tenant: String,
     pub current_job_count: u32,
+    /// The operator's LOCAL availability switch (TUI / `decent`), 2026-12-08.
+    /// `false` = paused here: dispatch must not assign. Absent = available
+    /// (old nodes). Dispatch owns its own switch (the dashboard) and sends
+    /// it on `ping.available`; the node takes jobs only when both are on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -485,6 +506,11 @@ pub struct CancelMessage {
 #[serde(rename_all = "camelCase")]
 pub struct PingMessage {
     pub tenant: String,
+    /// The dashboard's availability switch for this device (2026-12-08).
+    /// `false` = paused from the dashboard: the node releases its
+    /// keep-awake. Absent = no change (old dispatch sends no pings).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -573,6 +599,7 @@ mod tests {
             WorkerMessage::Heartbeat(HeartbeatMessage {
                 tenant: "driffs".into(),
                 current_job_count: 0,
+                available: None,
             })
         );
     }

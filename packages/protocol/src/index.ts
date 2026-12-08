@@ -63,6 +63,11 @@ export const RegisterMessageSchema = z.object({
 		os: z.string().optional(),
 		arch: z.string().optional(),
 	}),
+	/**
+	 * Why the node was away before this register, when it knows (`sleep`: the
+	 * Mac was asleep). Optional; older nodes omit it. Rust: OfflineReason.
+	 */
+	lastOfflineReason: z.enum(['sleep']).optional(),
 });
 export type RegisterMessage = z.infer<typeof RegisterMessageSchema>;
 
@@ -70,6 +75,11 @@ export const HeartbeatMessageSchema = z.object({
 	type: z.literal('heartbeat'),
 	tenant: z.string(),
 	currentJobCount: z.number().int(),
+	/**
+	 * The operator's LOCAL availability switch (TUI). `false` = paused on the
+	 * node: do not assign. Absent = available (older nodes).
+	 */
+	available: z.boolean().optional(),
 });
 
 export const JobAcceptedMessageSchema = z.object({
@@ -332,6 +342,11 @@ export const CancelMessageSchema = z.object({
 export const PingMessageSchema = z.object({
 	type: z.literal('ping'),
 	tenant: z.string(),
+	/**
+	 * The dashboard's availability switch for this device. `false` = paused
+	 * from the dashboard; the node releases its keep-awake. Absent = no change.
+	 */
+	available: z.boolean().optional(),
 });
 
 export const UpdateAvailableMessageSchema = z.object({

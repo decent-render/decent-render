@@ -272,6 +272,44 @@
         "supervisorVersion": "rust-0.0.2",
         "payloadVersion": "remotion-4.0.339"
       }
+    },
+    {
+      "name": "heartbeat (paused on the node: available false)",
+      "direction": "worker",
+      "wire": {
+        "type": "heartbeat",
+        "tenant": "driffs",
+        "currentJobCount": 0,
+        "available": false
+      }
+    },
+    {
+      "name": "register (after the Mac slept: lastOfflineReason sleep)",
+      "direction": "worker",
+      "wire": {
+        "type": "register",
+        "tenant": "driffs",
+        "protocolVersion": 2,
+        "operator": null,
+        "platform": "company",
+        "chip": "Apple M4 Max (darwin)",
+        "ramGb": 64,
+        "supervisorVersion": "rust-0.0.14",
+        "payloadVersion": "none",
+        "capabilities": {
+          "gpu": true
+        },
+        "lastOfflineReason": "sleep"
+      }
+    },
+    {
+      "name": "ping (dashboard availability)",
+      "direction": "server",
+      "wire": {
+        "type": "ping",
+        "tenant": "driffs",
+        "available": false
+      }
     }
   ],
   "reject": [
@@ -469,6 +507,36 @@
         "outputPutUrl": "https://r2.example.com/renders/t1/out.mp4?sig=4",
         "outputKey": "renders/t1/out.mp4",
         "purgeAfter": true
+      }
+    },
+    {
+      "name": "register with an unknown lastOfflineReason",
+      "direction": "worker",
+      "reason": "lastOfflineReason is a closed set (sleep); an unknown reason must not parse.",
+      "wire": {
+        "type": "register",
+        "tenant": "driffs",
+        "protocolVersion": 2,
+        "operator": null,
+        "platform": "company",
+        "chip": "Apple M4 Max (darwin)",
+        "ramGb": 64,
+        "supervisorVersion": "rust-0.0.14",
+        "payloadVersion": "none",
+        "capabilities": {
+          "gpu": true
+        },
+        "lastOfflineReason": "tired"
+      }
+    },
+    {
+      "name": "ping with a non-boolean available",
+      "direction": "server",
+      "reason": "ping.available is a boolean.",
+      "wire": {
+        "type": "ping",
+        "tenant": "driffs",
+        "available": "no"
       }
     }
   ]

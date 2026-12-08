@@ -208,6 +208,57 @@ pub(crate) fn sleep_line(available: Option<KeepAwakeState>, on_battery: bool) ->
     }
 }
 
+const PAUSE_FILE: &str = "paused";
+
+/// The local availability switch is a file in the config dir: present =
+/// paused on this machine. Read by the running node every 2 s.
+pub(crate) fn is_locally_paused(config_dir: &std::path::Path) -> bool {
+    config_dir.join(PAUSE_FILE).is_file()
+}
+
+pub(crate) fn set_locally_paused(config_dir: &std::path::Path, paused: bool) -> anyhow::Result<()> {
+    let path = config_dir.join(PAUSE_FILE);
+    if paused {
+        std::fs::create_dir_all(config_dir)?;
+        std::fs::write(&path, b"paused\n")?;
+    } else {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// One plain sentence for `decent status` and the TUI.
+pub(crate) fn availability_line(locally_paused: bool, dashboard_paused: bool) -> &'static str {
+    match (locally_paused, dashboard_paused) {
+        (false, false) => "yes — takes jobs",
+        (true, false) => {
+            "paused on this machine — `decent available on` (or `p` in decent tui) resumes"
+        }
+        (false, true) => "paused from the dashboard — resume it on decent-render.farm/devices",
+        (true, true) => "paused here and on the dashboard — both must be switched on",
+    }
+}
+
+/// [`on_battery_power`] at most every 30 s, for surfaces that redraw often
+/// (the TUI), so they do not spawn pmset several times a second.
+pub(crate) fn on_battery_power_cached() -> bool {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(std::time::Instant, bool)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    match *cache {
+        Some((at, value)) if at.elapsed() < std::time::Duration::from_secs(30) => value,
+        _ => {
+            let value = on_battery_power();
+            *cache = Some((std::time::Instant::now(), value));
+            value
+        }
+    }
+}
+
 /// True when macOS reports battery power. Unknown (no pmset, desktop Mac,
 /// Linux) counts as mains.
 pub(crate) fn on_battery_power() -> bool {
@@ -239,6 +290,8 @@ struct DaemonSnapshot {
     /// The while-available keep-awake (2026-12-08). `None` = not held
     /// (paused, not registered, or a daemon predating the line).
     available_keep_awake: Option<KeepAwakeState>,
+    locally_paused: bool,
+    dashboard_paused: bool,
     jobs_completed: u64,
     jobs_failed: u64,
     jobs_canceled: u64,
@@ -299,6 +352,8 @@ fn read_daemon_snapshot_from(path: &std::path::Path) -> Option<DaemonSnapshot> {
         current_job,
         keep_awake: KeepAwakeState::from_token(val("keep_awake")),
         available_keep_awake: KeepAwakeState::from_token(val("available_keep_awake")),
+        locally_paused: val("locally_paused") == "true",
+        dashboard_paused: val("dashboard_paused") == "true",
         jobs_completed: val("jobs_completed").parse().unwrap_or(0),
         jobs_failed: val("jobs_failed").parse().unwrap_or(0),
         jobs_canceled: val("jobs_canceled").parse().unwrap_or(0),
@@ -447,6 +502,15 @@ enum Command {
         #[command(subcommand)]
         action: AutoUpgradeCommand,
     },
+    /// Available for jobs (`on`) or paused (`off`). While available, the node
+    /// takes jobs and keeps the Mac awake on mains power; while paused it stays
+    /// connected, takes no jobs and lets the Mac sleep. A running node picks
+    /// the change up within seconds. The dashboard has its own switch; the
+    /// node is available only when both are on. Without an argument: show it.
+    Available {
+        #[arg(value_enum)]
+        state: Option<OnOff>,
+    },
     /// Stop the daemon: the node disconnects from dispatch and stops
     /// rendering, but stays installed. Use `resume` to start it again.
     /// Note that a paused daemon comes back after a reboot on both platforms —
@@ -476,6 +540,12 @@ enum Command {
         #[arg(long, env = "ALLOW_REAL_JOBS", default_value_t = false)]
         allow_real_jobs: bool,
     },
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum OnOff {
+    On,
+    Off,
 }
 
 #[derive(Subcommand)]
@@ -1070,6 +1140,7 @@ fn build_register(token: &str) -> RegisterMessage {
         // allow_real_jobs meant any node with the switch on advertised itself as
         // GPU-capable, so dispatch would send it work it could not render.
         capabilities: detect_capabilities(),
+        last_offline_reason: None,
     }
 }
 
@@ -1129,6 +1200,27 @@ async fn main() -> anyhow::Result<()> {
             let (obs, _status_rx, _log_rx) = Observability::channels(SupervisorStatus::default());
             obs.set_allow_real_jobs(allow_real_jobs);
             obs.set_auto_upgrade_enabled(service_managed && auto_upgrade::is_enabled(&config_dir));
+            // The local availability switch (`decent available`, TUI `p`):
+            // a file another invocation may flip at any time.
+            obs.set_locally_paused(is_locally_paused(&config_dir));
+            {
+                let obs_pause = obs.clone();
+                let pause_dir = config_dir.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        let paused = is_locally_paused(&pause_dir);
+                        if paused != obs_pause.locally_paused() {
+                            obs_pause.log(supervisor_core::status::LogLine::info(if paused {
+                                "Paused on this machine: no new jobs; the Mac may sleep".to_string()
+                            } else {
+                                "Available again on this machine".to_string()
+                            }));
+                        }
+                        obs_pause.set_locally_paused(paused);
+                    }
+                });
+            }
             if service_managed {
                 let obs_flag = obs.clone();
                 let flag_dir = config_dir.clone();
@@ -1191,6 +1283,8 @@ async fn main() -> anyhow::Result<()> {
                                     .map(|k| k.as_token())
                                     .unwrap_or(""),
                             );
+                            line("locally_paused", &s.locally_paused.to_string());
+                            line("dashboard_paused", &s.dashboard_paused.to_string());
                             line("jobs_completed", &s.jobs_completed.to_string());
                             line("jobs_failed", &s.jobs_failed.to_string());
                             line("jobs_canceled", &s.jobs_canceled.to_string());
@@ -1515,6 +1609,10 @@ async fn main() -> anyhow::Result<()> {
                         );
                     }
                     println!(
+                        "available   : {}",
+                        availability_line(s.locally_paused, s.dashboard_paused)
+                    );
+                    println!(
                         "sleep       : {}",
                         sleep_line(s.available_keep_awake, on_battery_power())
                     );
@@ -1639,6 +1737,34 @@ async fn main() -> anyhow::Result<()> {
                     println!("Could not restart the daemon automatically ({e:#}). Run:");
                     println!("  {}", service::manual_restart_hint());
                 }
+            }
+            Ok(())
+        }
+
+        Command::Available { state } => {
+            let dir = config_dir()?;
+            match state {
+                Some(OnOff::On) => {
+                    set_locally_paused(&dir, false)?;
+                    println!(
+                        "Available: the node takes jobs and keeps this Mac awake on mains power."
+                    );
+                }
+                Some(OnOff::Off) => {
+                    set_locally_paused(&dir, true)?;
+                    println!("Paused: the node stays connected, takes no new jobs, and lets this Mac sleep.");
+                    println!("A job already rendering finishes first.");
+                }
+                None => {}
+            }
+            let snap = read_daemon_snapshot().filter(|s| s.is_fresh());
+            let dashboard_paused = snap.as_ref().is_some_and(|s| s.dashboard_paused);
+            println!(
+                "available   : {}",
+                availability_line(is_locally_paused(&dir), dashboard_paused)
+            );
+            if snap.is_none() {
+                println!("(the node is not running; the switch applies when it starts)");
             }
             Ok(())
         }
@@ -3132,6 +3258,8 @@ mod helper_unit_tests {
             current_job: None,
             keep_awake: None,
             available_keep_awake: None,
+            locally_paused: false,
+            dashboard_paused: false,
             jobs_completed: 0,
             jobs_failed: 0,
             jobs_canceled: 0,
@@ -3168,6 +3296,22 @@ mod daemon_status_tests {
         assert!(sleep_line(Some(KeepAwakeState::Held), true).contains("battery"));
         assert!(sleep_line(Some(KeepAwakeState::FailedToAcquire), false).contains("caffeinate"));
         assert!(sleep_line(None, false).contains("not available"));
+    }
+
+    #[test]
+    fn the_local_pause_switch_round_trips_through_its_file() {
+        let dir = scratch_dir("pause");
+        assert!(!is_locally_paused(&dir));
+        set_locally_paused(&dir, true).unwrap();
+        assert!(is_locally_paused(&dir));
+        set_locally_paused(&dir, true).unwrap();
+        set_locally_paused(&dir, false).unwrap();
+        assert!(!is_locally_paused(&dir));
+        set_locally_paused(&dir, false).unwrap(); // idempotent
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(availability_line(false, false).starts_with("yes"));
+        assert!(availability_line(true, false).contains("decent available on"));
+        assert!(availability_line(false, true).contains("dashboard"));
     }
 
     #[test]

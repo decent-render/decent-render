@@ -94,6 +94,10 @@ pub struct SupervisorStatus {
     /// Latest supervisor version reported by dispatch via `updateAvailable`,
     /// when one is available. `None` = up to date (or not yet notified).
     pub update_available: Option<String>,
+    /// Paused on this node (TUI / `decent available off`), 2026-12-08.
+    pub locally_paused: bool,
+    /// Paused from the dashboard (dispatch's `ping.available: false`).
+    pub dashboard_paused: bool,
 }
 
 impl Default for SupervisorStatus {
@@ -111,6 +115,8 @@ impl Default for SupervisorStatus {
             allow_real_jobs: false,
             auto_upgrade_enabled: false,
             update_available: None,
+            locally_paused: false,
+            dashboard_paused: false,
         }
     }
 }
@@ -176,6 +182,8 @@ pub struct Observability {
     pub log_tx: Option<broadcast::Sender<LogLine>>,
     pub allow_flag: Arc<AtomicBool>,
     pub auto_upgrade_flag: Arc<AtomicBool>,
+    pub local_pause_flag: Arc<AtomicBool>,
+    pub dashboard_pause_flag: Arc<AtomicBool>,
 }
 
 impl Default for Observability {
@@ -185,6 +193,8 @@ impl Default for Observability {
             log_tx: None,
             allow_flag: Arc::new(AtomicBool::new(false)),
             auto_upgrade_flag: Arc::new(AtomicBool::new(false)),
+            local_pause_flag: Arc::new(AtomicBool::new(false)),
+            dashboard_pause_flag: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -206,6 +216,8 @@ impl Observability {
             log_tx: Some(log_tx.clone()),
             allow_flag: Arc::new(AtomicBool::new(false)),
             auto_upgrade_flag: Arc::new(AtomicBool::new(false)),
+            local_pause_flag: Arc::new(AtomicBool::new(false)),
+            dashboard_pause_flag: Arc::new(AtomicBool::new(false)),
         };
         (obs, status_rx, log_rx)
     }
@@ -252,6 +264,32 @@ impl Observability {
     pub fn set_auto_upgrade_enabled(&self, value: bool) {
         self.auto_upgrade_flag.store(value, Ordering::Relaxed);
         self.update_status(|s| s.auto_upgrade_enabled = value);
+    }
+
+    /// Paused on this node (the operator's local switch; the CLI persists it).
+    pub fn locally_paused(&self) -> bool {
+        self.local_pause_flag.load(Ordering::Relaxed)
+    }
+
+    pub fn set_locally_paused(&self, value: bool) {
+        self.local_pause_flag.store(value, Ordering::Relaxed);
+        self.update_status(|s| s.locally_paused = value);
+    }
+
+    /// Paused from the dashboard (last `ping.available` from dispatch).
+    pub fn dashboard_paused(&self) -> bool {
+        self.dashboard_pause_flag.load(Ordering::Relaxed)
+    }
+
+    pub fn set_dashboard_paused(&self, value: bool) {
+        self.dashboard_pause_flag.store(value, Ordering::Relaxed);
+        self.update_status(|s| s.dashboard_paused = value);
+    }
+
+    /// Available for jobs: neither switch is off. The node takes jobs and
+    /// keeps the Mac awake only while this holds.
+    pub fn is_available(&self) -> bool {
+        !self.locally_paused() && !self.dashboard_paused()
     }
 }
 

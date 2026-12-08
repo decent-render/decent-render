@@ -6,6 +6,15 @@ itself is governed by `fixtures/v2.json` (the shared Rust⇄TS contract).
 
 ## [Unreleased]
 
+- **Availability and sleep reason (unattended nodes, 2026-12-08)** — three
+  OPTIONAL fields, no `PROTOCOL_VERSION` change: `heartbeat.available`
+  (the operator's local pause switch; `false` = do not assign),
+  `ping.available` (the dashboard's switch, sent by dispatch; `false` = the
+  node releases its keep-awake), and `register.lastOfflineReason`
+  (closed set: `'sleep'` — the Mac was asleep before this register). Old
+  peers ignore them. Shared fixtures add one case per field and reject
+  fixtures for an unknown reason and a non-boolean `ping.available`.
+
 - **R2 legacy cut: `jobAssign.codec` is now OPTIONAL** — a still job has no
   video codec, and dispatch no longer sends the round-1 `'h264'` stand-in
   (that stand-in existed purely so pre-R2 schemas would accept the frame; no
