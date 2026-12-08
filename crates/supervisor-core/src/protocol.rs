@@ -606,6 +606,9 @@ pub struct PingMessage {
     /// The dashboard's availability switch for this device (2026-12-08).
     /// `false` = paused from the dashboard: the node releases its
     /// keep-awake. Absent = no change (old dispatch sends no pings).
+    /// The node forgets a dashboard pause at every register, so a dispatch
+    /// that holds a device paused MUST send `ping{available:false}` right
+    /// after each register.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub available: Option<bool>,
 }

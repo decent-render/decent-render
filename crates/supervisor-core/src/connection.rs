@@ -423,6 +423,7 @@ fn frame_is_for(
 /// much larger than the monotonic step between two observations means the
 /// machine was asleep in between.
 pub(crate) mod sleep_watch {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
     use std::time::{Duration, Instant, SystemTime};
 
@@ -430,6 +431,11 @@ pub(crate) mod sleep_watch {
     pub(crate) const SLEEP_GAP: Duration = Duration::from_secs(30);
 
     static LAST: Mutex<Option<(Instant, SystemTime)>> = Mutex::new(None);
+    /// A sleep that `touch()` saw and the next register has not reported yet.
+    /// `touch()` records "now" as it detects the sleep, so without this the
+    /// reconnect that the detection triggers would compare against that fresh
+    /// mark and never say "sleep" (review finding on fde8c88).
+    static UNREPORTED_SLEEP: AtomicBool = AtomicBool::new(false);
 
     /// Pure core: did the machine sleep between `then` and `now`?
     pub(crate) fn slept_between(then: (Instant, SystemTime), now: (Instant, SystemTime)) -> bool {
@@ -444,21 +450,38 @@ pub(crate) mod sleep_watch {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         let slept = last.is_some_and(|then| slept_between(then, now));
         *last = Some(now);
+        if slept {
+            UNREPORTED_SLEEP.store(true, Ordering::SeqCst);
+        }
         slept
     }
 
     /// For the reconnect register: did the machine sleep since the last
-    /// touch (without recording a new one)?
-    pub(crate) fn slept_since_last_touch() -> bool {
+    /// report? True when it slept since the last touch (the socket error won
+    /// the race), or when a touch saw a sleep that no register has reported
+    /// yet (the tick won). Consumes the unreported sleep.
+    pub(crate) fn take_sleep_for_register() -> bool {
         let now = (Instant::now(), SystemTime::now());
-        LAST.lock()
+        let since_touch = LAST
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_some_and(|then| slept_between(then, now))
+            .is_some_and(|then| slept_between(then, now));
+        let seen_by_touch = UNREPORTED_SLEEP.swap(false, Ordering::SeqCst);
+        since_touch || seen_by_touch
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn a_sleep_seen_by_the_tick_reaches_exactly_one_register() {
+            // The tick path: touch() saw the sleep and moved LAST to "now",
+            // so only the unreported flag can carry it to the register.
+            UNREPORTED_SLEEP.store(true, Ordering::SeqCst);
+            assert!(take_sleep_for_register(), "the reconnect must say sleep");
+            assert!(!take_sleep_for_register(), "and only once");
+        }
 
         #[test]
         fn a_wall_clock_jump_beyond_the_monotonic_clock_is_sleep() {
@@ -720,6 +743,14 @@ async fn run_session(
     }
 
     obs.update_status(|s| s.connection = ConnectionState::Registered);
+    // The dashboard switch is dispatch's state, not ours: every register
+    // starts from "not paused by the dashboard", and a dispatch that holds
+    // this device paused says so with `ping{available:false}` right after
+    // the register. Otherwise a resume made while the node was offline would
+    // never arrive and the node would stay paused until a restart.
+    if obs.dashboard_paused() {
+        obs.set_dashboard_paused(false);
+    }
     // Registered and not paused = available for jobs: keep the Mac out of
     // system sleep (mains power only). Reconciled every second by
     // `availability_tick`; dropped on every return path of run_session, so a
@@ -1640,7 +1671,7 @@ pub async fn run_until_exit(
         let session_start = std::time::Instant::now();
         // A reconnect after sleep says so in its register (2026-12-08).
         let mut this_register = register.clone();
-        if sleep_watch::slept_since_last_touch() {
+        if sleep_watch::take_sleep_for_register() {
             this_register.last_offline_reason = Some(crate::protocol::OfflineReason::Sleep);
         }
         match run_session(

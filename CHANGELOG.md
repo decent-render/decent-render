@@ -54,6 +54,23 @@ The format follows Keep a Changelog and semantic versioning.
   install` again after upgrading. Because the running 0.0.13 daemon cannot
   upgrade itself, upgrade such a node once by hand (`brew update && brew
   upgrade decent`, then `decent install`).
+- **A render that finished uploading is no longer reported as failed** when
+  the runner crashes during cleanup afterwards. The runner sends a receipt
+  the moment the upload is confirmed (`uploaded`), bound to the job,
+  attempt and assigned output key; a non-zero exit after a valid receipt
+  completes the job. A foreign job, stale attempt, other key or duplicate
+  receipt never completes it. Needs a runner payload built with the new
+  `@decent-render/runner-core`.
+- When the runner gives no measured frame count, a still is billed as one
+  frame, not as the composition's length.
+- A Mac that slept now reports it when the 1-second check notices the sleep
+  first (the reason used to be lost on that path).
+- A pause set from the dashboard is forgotten at every reconnect; dispatch
+  re-sends it after the register (`ping{available:false}`). Before, a resume
+  made while the node was offline never arrived and the node stayed paused
+  until restarted.
+- The keep-awake helper (`caffeinate -w`) exits with the node, so a node
+  killed with `kill -9` outside launchd no longer leaves the Mac held awake.
 
 ## [0.0.13] - 2026-09-10
 

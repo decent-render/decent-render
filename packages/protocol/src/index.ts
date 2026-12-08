@@ -358,6 +358,9 @@ export const PingMessageSchema = z.object({
 	/**
 	 * The dashboard's availability switch for this device. `false` = paused
 	 * from the dashboard; the node releases its keep-awake. Absent = no change.
+	 * The node forgets a dashboard pause at every register, so a dispatch that
+	 * holds a device paused must send `ping{available:false}` right after each
+	 * register.
 	 */
 	available: z.boolean().optional(),
 });

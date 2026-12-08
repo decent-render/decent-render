@@ -618,6 +618,18 @@ fn workdir_bytes(path: &Path) -> u64 {
 /// [`max_workdir_bytes`].
 /// The cache keys an assignment pins: its payload sha, browser sha (if
 /// any), and bundle sha. Used for in-flight protection in the cache sweep.
+/// Frame count to bill when the runner gave no measured metrics (a `done`
+/// without metrics, or a completion on the upload receipt alone). A still is
+/// ONE frame, exactly what runner-core measures for it; billing it as the
+/// composition's `durationFrames` would charge a 300-frame video for a PNG.
+fn fallback_frames(assign: &JobAssignMessage) -> u64 {
+    if assign.still.is_some() {
+        1
+    } else {
+        assign.duration_frames
+    }
+}
+
 pub fn cache_keys_for(assign: &JobAssignMessage) -> Vec<String> {
     let mut keys = vec![format!("payloads:{}", assign.payload_sha256)];
     if let Some(sha) = assign.browser_sha256.as_deref() {
@@ -1023,7 +1035,7 @@ async fn run_job_inner(
                         tracing::info!(job_id = %assign.job_id, output_size_in_bytes, wall_time_ms, "runner done");
                         let mut m = metrics.unwrap_or(JobMetrics {
                             wall_ms: wall_time_ms,
-                            frames: assign.duration_frames,
+                            frames: fallback_frames(&assign),
                             output_size_in_bytes: None,
                         });
                         // The `done` envelope always carries the output size;
@@ -1106,7 +1118,7 @@ async fn run_job_inner(
             );
             return Ok(done_metrics.unwrap_or(JobMetrics {
                 wall_ms: run_started.elapsed().as_millis() as u64,
-                frames: assign.duration_frames,
+                frames: fallback_frames(&assign),
                 output_size_in_bytes: Some(size_in_bytes),
             }));
         }
@@ -1464,6 +1476,19 @@ mod tests {
         drop(_cancel_tx);
         server.abort();
         completed
+    }
+
+    /// Billing fallback: a still is one frame, a video its composition length.
+    #[test]
+    fn fallback_frames_counts_a_still_as_one_frame() {
+        let base = r#""type":"jobAssign","tenant":"driffs","jobId":"j","attempt":1,"kind":"standard","durationFrames":300,"fps":30,"codec":"h264","bundleSha256":"s","bundleGetUrl":"u","payloadSha256":"p","payloadGetUrl":"u","inputPropsGetUrl":"u","assetGetUrls":[],"outputPutUrl":"u","outputKey":"k","purgeAfter":true"#;
+        let video: JobAssignMessage = serde_json::from_str(&format!("{{{base}}}")).unwrap();
+        let still: JobAssignMessage = serde_json::from_str(&format!(
+            r#"{{{base},"still":{{"frame":12,"format":"png"}}}}"#
+        ))
+        .unwrap();
+        assert_eq!(fallback_frames(&video), 300);
+        assert_eq!(fallback_frames(&still), 1);
     }
 
     /// THE INCIDENT: upload durable, then the process dies. The render is

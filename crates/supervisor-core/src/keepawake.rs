@@ -189,6 +189,10 @@ impl JobKeepAwake {
             // Drop kills it.
             match Command::new("/usr/bin/caffeinate")
                 .arg("-i")
+                // -w: exit with the supervisor, so a node killed with -9
+                // (outside launchd) never leaves the Mac held awake.
+                .arg("-w")
+                .arg(std::process::id().to_string())
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -315,6 +319,10 @@ impl AvailableKeepAwake {
         {
             match Command::new("/usr/bin/caffeinate")
                 .arg("-s")
+                // -w: exit with the supervisor, so a node killed with -9
+                // (outside launchd) never leaves the Mac held awake.
+                .arg("-w")
+                .arg(std::process::id().to_string())
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
