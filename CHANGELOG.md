@@ -8,6 +8,8 @@ The format follows Keep a Changelog and semantic versioning.
 
 ## [Unreleased]
 
+## [0.0.14] - 2026-12-08
+
 ### Added
 
 - **Run a Mac node unattended.** On the night of the first KOMMERZ order,
