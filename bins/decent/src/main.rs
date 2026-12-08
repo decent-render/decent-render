@@ -2534,9 +2534,12 @@ async fn run_doctor() -> i32 {
         disk_check(),
         version_check(),
     ];
-    let mut checks = checks;
     #[cfg(target_os = "macos")]
-    checks.extend(unattended_checks(&MacFacts::read()));
+    let checks = {
+        let mut checks = checks;
+        checks.extend(unattended_checks(&MacFacts::read()));
+        checks
+    };
     for check in &checks {
         println!("{}", render_check(check));
     }

@@ -8,6 +8,34 @@ The format follows Keep a Changelog and semantic versioning.
 
 ## [Unreleased]
 
+### Added
+
+- **Run a Mac node unattended.** On the night of the first KOMMERZ order,
+  Mac-min-1 stopped when the Mac logged out (the node ran as a login-session
+  LaunchAgent) and twice went to sleep between jobs.
+  - `decent install --system` installs the node as a LaunchDaemon that runs
+    as the operator (never root), starts at boot with nobody logged in and
+    survives logout. It asks for the administrator password once in the
+    standard macOS dialog (no terminal `sudo`), removes the old agent and
+    turns on "start up after a power failure" on desktop Macs. `status`,
+    `pause`, `resume`, `restart` and `uninstall` handle both modes.
+  - While the node is available for jobs it keeps the Mac awake on mains
+    power (`caffeinate -s`; the display may sleep). Released when paused,
+    disconnected or stopped. No `pmset` changes needed.
+  - `decent available on|off` (and `p` in `decent tui`): pause the node
+    without disconnecting it. The dashboard can pause it too
+    (`ping.available`, needs the matching dispatch release); the node takes
+    jobs only when both switches are on.
+  - `decent status` prints `available` and `sleep` lines in plain words.
+    `decent doctor` checks the service mode, sleep, automatic logout,
+    automatic login (agent mode only), start-up after a power failure and
+    FileVault, each with its fix.
+  - A node that was asleep says so when it reconnects
+    (`register.lastOfflineReason: "sleep"`), so the dashboard can show why
+    it was offline.
+  Protocol: three additive-optional fields; `PROTOCOL_VERSION` stays 2.
+  Existing nodes: upgrade, then run `decent install --system` once.
+
 ### Fixed
 
 - **Auto-upgrade on macOS daemons could not find `brew`.** Under the
