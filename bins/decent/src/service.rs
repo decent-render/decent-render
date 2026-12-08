@@ -1398,11 +1398,11 @@ mod tests {
             &s.exe,
             &s.dispatch_url,
             &s.log_path,
-            "ray&co",
-            std::path::Path::new("/Users/ray"),
+            "op&co",
+            std::path::Path::new("/Users/operator"),
         );
         assert!(
-            text.contains("<key>UserName</key>\n    <string>ray&amp;co</string>"),
+            text.contains("<key>UserName</key>\n    <string>op&amp;co</string>"),
             "{text}"
         );
         assert!(
@@ -1410,7 +1410,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("<key>HOME</key>\n        <string>/Users/ray</string>"),
+            text.contains("<key>HOME</key>\n        <string>/Users/operator</string>"),
             "{text}"
         );
         assert!(text.contains(&format!("<string>{}</string>", imp::LAUNCHD_PATH)));
