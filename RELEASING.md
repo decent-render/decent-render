@@ -101,6 +101,13 @@ unreachable community machine as the first witness.
 
 ### `HOMEBREW_TAP_TOKEN` — what it must be (learned the hard way, v0.0.9)
 
+**Current token:** `homebrew-tap-release`, created 2026-12-08, **expires
+2027-12-07**. Renew it before then (same settings as below), then
+`gh secret set HOMEBREW_TAP_TOKEN --repo decent-render/decent-render`. The
+previous token died unnoticed: the v0.0.15 `publish-homebrew-formula` job
+failed with "Bad credentials", and only that job had to be re-run
+(`gh run rerun <run-id> --failed`) once the secret was replaced.
+
 The `publish-homebrew-formula` job pushes to `decent-render/homebrew-tap`,
 a **different repo** from this one, so `GITHUB_TOKEN` cannot do it. The
 `HOMEBREW_TAP_TOKEN` secret must be a **fine-grained PAT** with:
