@@ -8,7 +8,14 @@ The format follows Keep a Changelog and semantic versioning.
 
 ## [Unreleased]
 
-## [0.0.14] - 2026-12-08
+## [0.0.15] - 2026-12-08
+
+Everything listed under 0.0.14 below. 0.0.14 was tagged but never published:
+its release build was cancelled because GitHub retired the macOS 14 build
+machine, and a published release tag cannot be moved. 0.0.15 is the same code
+plus the build fix (Apple Silicon now builds on macOS 15).
+
+## [0.0.14] - 2026-12-08 [YANKED: tagged, never published]
 
 ### Added
 
