@@ -233,7 +233,10 @@ fn draw_status_panel(frame: &mut Frame, area: Rect, status: &SupervisorStatus) {
                 status.locally_paused,
                 status.dashboard_paused,
                 status.browser_unavailable.as_deref(),
-                supervisor_core::mac_session::nobody_logged_in(),
+                // Asked only while Chrome is blocked (a launchd call per redraw
+                // would be waste).
+                status.browser_unavailable.is_some()
+                    && supervisor_core::mac_session::nobody_logged_in(),
             ),
             if status.locally_paused
                 || status.dashboard_paused

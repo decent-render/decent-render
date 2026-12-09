@@ -5,8 +5,10 @@
 //! Nobody knew it had crashed. These read macOS's own records, cheaply and
 //! without root:
 //!
-//! - [`nobody_logged_in`]: the console device belongs to root while the Mac
-//!   sits at the login window, and to the logged-in user otherwise.
+//! - [`nobody_logged_in`]: this user has no desktop (GUI) session — asked
+//!   of launchd (`launchctl print gui/<uid>`, about 10 ms). Not "who owns the
+//!   console": with fast user switching the login window can be in front while
+//!   this user's session still runs behind it (Chrome can still start).
 //! - [`restarted_after_crash_at`]: macOS writes a kernel panic report into
 //!   `/Library/Logs/DiagnosticReports` during the boot that follows the
 //!   panic; a report newer than this boot means "this Mac came back from a
@@ -18,17 +20,34 @@
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-/// True when nobody is logged in to this Mac's desktop (macOS only).
+/// True when THIS user has no desktop session on this Mac, so Chrome cannot
+/// start (macOS only; false elsewhere and when launchd cannot be asked).
 pub fn nobody_logged_in() -> bool {
     #[cfg(target_os = "macos")]
     {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata("/dev/console").is_ok_and(|m| m.uid() == 0)
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        match std::process::Command::new("/bin/launchctl")
+            .args(["print", &format!("gui/{uid}")])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+        {
+            Ok(status) => !status.success(),
+            Err(_) => false,
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
         false
     }
+}
+
+/// True when this user can read macOS's crash reports (an admin account can;
+/// a standard account cannot, and then crashes go unreported).
+pub fn can_read_crash_reports() -> bool {
+    std::fs::read_dir(DIAGNOSTIC_REPORTS).is_ok()
 }
 
 /// When this Mac booted, from `kern.boottime` (macOS only).
@@ -165,6 +184,14 @@ mod tests {
             crash_before_boot(Path::new("/nonexistent/reports"), SystemTime::now()),
             None
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_user_running_the_tests_has_a_session_answer() {
+        // On a developer Mac the test runner's user is logged in; on a CI
+        // runner it may not be. Either way the call answers without panicking.
+        let _ = nobody_logged_in();
     }
 
     #[cfg(target_os = "macos")]

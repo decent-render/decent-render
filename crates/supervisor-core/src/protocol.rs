@@ -149,13 +149,16 @@ pub struct RegisterMessage {
     pub restarted_after_crash_at: Option<u64>,
 }
 
+/// The largest time a JavaScript `Date` can hold (ms); dispatch stores it as one.
+pub const MAX_DATE_MILLIS: u64 = 8_640_000_000_000_000;
+
 /// `restartedAfterCrashAt`: present means a positive integer (zod: int,
 /// positive); absent = None (via `default`).
 fn positive_millis<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
     let v = u64::deserialize(d)?;
-    if v == 0 {
+    if v == 0 || v > MAX_DATE_MILLIS {
         return Err(serde::de::Error::custom(
-            "restartedAfterCrashAt must be positive",
+            "restartedAfterCrashAt must be a positive time no later than 8.64e15 ms",
         ));
     }
     Ok(Some(v))

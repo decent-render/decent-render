@@ -76,7 +76,7 @@ export const RegisterMessageSchema = z.object({
 	 * dispatches (closed enum) keep accepting the register. Rust:
 	 * RegisterMessage.restarted_after_crash_at.
 	 */
-	restartedAfterCrashAt: z.number().int().positive().optional(),
+	restartedAfterCrashAt: z.number().int().positive().max(8_640_000_000_000_000).optional(),
 });
 export type RegisterMessage = z.infer<typeof RegisterMessageSchema>;
 

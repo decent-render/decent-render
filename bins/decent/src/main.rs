@@ -1666,7 +1666,8 @@ async fn main() -> anyhow::Result<()> {
                             s.locally_paused,
                             s.dashboard_paused,
                             s.browser_unavailable.as_deref(),
-                            supervisor_core::mac_session::nobody_logged_in()
+                            s.browser_unavailable.is_some()
+                                && supervisor_core::mac_session::nobody_logged_in()
                         )
                     );
                     if let Some(test) = &s.last_self_test {
@@ -1825,7 +1826,9 @@ async fn main() -> anyhow::Result<()> {
                     is_locally_paused(&dir),
                     dashboard_paused,
                     snap.as_ref().and_then(|s| s.browser_unavailable.as_deref()),
-                    supervisor_core::mac_session::nobody_logged_in()
+                    snap.as_ref()
+                        .is_some_and(|s| s.browser_unavailable.is_some())
+                        && supervisor_core::mac_session::nobody_logged_in()
                 )
             );
             if snap.is_none() {
@@ -2679,6 +2682,8 @@ struct MacFacts {
     nobody_logged_in: bool,
     /// This boot followed a crash (macOS panic report), unix ms.
     restarted_after_crash_at: Option<u64>,
+    /// This account can read macOS's crash reports (admins can).
+    crash_reports_readable: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -2738,6 +2743,7 @@ impl MacFacts {
             filevault_on: filevault,
             nobody_logged_in: supervisor_core::mac_session::nobody_logged_in(),
             restarted_after_crash_at: supervisor_core::mac_session::restarted_after_crash_at(),
+            crash_reports_readable: supervisor_core::mac_session::can_read_crash_reports(),
         }
     }
 }
@@ -2862,7 +2868,14 @@ fn unattended_checks(f: &MacFacts) -> Vec<Check> {
             "after a restart this Mac waits at the FileVault password screen, and automatic login is not possible while FileVault is on. For a dedicated render Mac: System Settings > Privacy & Security > FileVault: off",
         ));
     }
-    // A crash before this boot.
+    // A crash before this boot (only knowable when the reports are readable).
+    if !f.crash_reports_readable {
+        out.push(check(
+            "crash",
+            Level::Ok,
+            &format!("this account cannot read macOS crash reports ({}), so crash restarts are not reported; an administrator account can", supervisor_core::mac_session::DIAGNOSTIC_REPORTS),
+        ));
+    }
     if let Some(at) = f.restarted_after_crash_at {
         let when = supervisor_core::mac_session::utc_minute(
             std::time::UNIX_EPOCH + std::time::Duration::from_millis(at),
@@ -2930,6 +2943,7 @@ mod unattended_doctor_tests {
             filevault_on: Some(false),
             nobody_logged_in: true,
             restarted_after_crash_at: Some(1_796_819_100_000),
+            crash_reports_readable: true,
             ..Default::default()
         };
         let c = unattended_checks(&f);
@@ -3000,6 +3014,25 @@ mod unattended_doctor_tests {
         });
         assert_eq!(level(&c, "service"), Some(Level::Warn));
         assert_eq!(c.len(), 1, "{c:?}");
+    }
+
+    #[test]
+    fn unreadable_crash_reports_are_named_not_hidden() {
+        let f = MacFacts {
+            system_mode: true,
+            autologin: true,
+            crash_reports_readable: false,
+            ..Default::default()
+        };
+        let c = unattended_checks(&f);
+        let crash = c.iter().find(|x| x.name == "crash").expect("a crash line");
+        assert_eq!(crash.level, Level::Ok);
+        assert!(crash.detail.contains("cannot read"), "{}", crash.detail);
+        let readable = unattended_checks(&MacFacts {
+            crash_reports_readable: true,
+            ..f
+        });
+        assert!(readable.iter().all(|x| x.name != "crash"));
     }
 
     #[test]

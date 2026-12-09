@@ -1075,16 +1075,17 @@ async fn run_session(
                         ));
                     }
                 }
+                // One read: `available` and the reason must agree (a heartbeat saying
+                // "not available" without a reason would show the Mac as ready).
+                let not_ready_reason = crate::browser_health::not_ready_reason(obs.locally_paused());
                 let msg = WorkerMessage::Heartbeat(HeartbeatMessage {
                     tenant: register.tenant.clone(),
                     current_job_count,
                     // Paused here, or Chrome cannot start (CHROME HEALTH):
                     // either way dispatch must not choose this node.
-                    available: Some(
-                        !obs.locally_paused() && !crate::browser_health::is_blocked(),
-                    ),
+                    available: Some(not_ready_reason.is_none()),
                     // And why, so the Macs page can say it (2026-12-09).
-                    not_ready_reason: crate::browser_health::not_ready_reason(obs.locally_paused()),
+                    not_ready_reason,
                 });
                 if sink.send(Message::Text(send(msg))).await.is_err() {
                     // PACKET 5: the socket died with a job still in flight —
