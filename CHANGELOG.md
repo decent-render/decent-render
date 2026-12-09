@@ -15,7 +15,10 @@ The format follows Keep a Changelog and semantic versioning.
   node still took a job, Chrome could not start ("Failed to launch the
   browser process"), and the job failed for the customer.
   - The job is now handed back instead (`jobRejected`): dispatch puts it
-    back in line with the attempt refunded, and nobody is charged.
+    back in line with the attempt refunded, and nobody is charged. The node
+    first test-starts Chrome itself, so a composition that merely throws
+    the same text still fails normally and blocks nothing. A node hands a
+    given job back at most once, so no job can circle the fleet for free.
   - The node then takes no jobs and tells dispatch so (heartbeat
     `available: false`). `decent status` says "Chrome can't start on this
     Mac … Logging in to the Mac's desktop usually fixes it", `decent doctor`

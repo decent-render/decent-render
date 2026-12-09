@@ -861,15 +861,26 @@ echo '{"type":"error","message":"boom"}'
     let _ = std::fs::remove_dir_all(fail_dir);
 }
 
-/// CHROME HEALTH rule 1: a runner whose Chrome did not start hands the job
-/// back (`jobRejected`, never `jobFailed`) and blocks the node; any other
-/// runner error stays a `jobFailed` and blocks nothing.
+/// CHROME HEALTH rule 1: a runner whose Chrome did not start (confirmed by
+/// the node's own check) hands the job back (`jobRejected`) and blocks the
+/// node; the same text while Chrome starts fine, and any other runner
+/// error, stay a `jobFailed` and block nothing.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_chrome_launch_failure_hands_the_job_back_and_blocks_the_node() {
     let _serial = crate::tests_support::PROCESS_TREE_TESTS.lock().await;
     crate::browser_health::clear();
     let pid = std::process::id();
+    // The node's own Chrome check must fail too before a hand-back: point
+    // it at a "Chrome" that cannot start.
+    let chrome_dir = tempfile::tempdir().unwrap();
+    let bad_chrome = chrome_dir.path().join("chrome");
+    std::fs::write(&bad_chrome, "#!/bin/sh\nexit 1\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bad_chrome, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    crate::browser_health::remember_executable(&bad_chrome);
 
     let sha = format!("test-no-chrome-{pid}");
     let dir = seed_fake_payload(
@@ -904,9 +915,40 @@ echo '{"type":"error","message":"Failed to launch the browser process! Error: Cl
         other => panic!("expected jobRejected, got {other:?}"),
     }
     assert!(crate::browser_health::is_blocked());
-    assert!(crate::browser_health::blocked_reason()
-        .is_some_and(|r| r.starts_with("Failed to launch the browser process!")));
     crate::browser_health::clear();
+
+    // The same text thrown by a composition while Chrome starts fine is the
+    // job's own failure: jobFailed, nothing blocked.
+    let good_chrome = chrome_dir.path().join("good-chrome");
+    std::fs::write(&good_chrome, "#!/bin/sh\necho '<html></html>'\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&good_chrome, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    crate::browser_health::remember_executable(&good_chrome);
+    let (tx3, mut rx3) = tokio::sync::mpsc::unbounded_channel();
+    let (_c3, cancel3) = tokio::sync::oneshot::channel::<()>();
+    crate::runner::run_job(
+        serde_json::from_str::<crate::protocol::JobAssignMessage>(&job_assign_json(
+            &format!("job-fake-launch-text-{pid}"),
+            &sha,
+        ))
+        .unwrap(),
+        cancel3,
+        tx3,
+        std::time::Duration::from_secs(30),
+        1024 * 1024 * 1024,
+    )
+    .await;
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), rx3.recv())
+        .await
+        .expect("a terminal frame within 5s")
+        .expect("channel open");
+    assert!(
+        matches!(frame, crate::protocol::WorkerMessage::JobFailed(_)),
+        "a composition's own launch text must fail normally, got {frame:?}"
+    );
+    assert!(!crate::browser_health::is_blocked());
 
     // Any other runner error is the job's own failure.
     let other_sha = format!("test-other-error-{pid}");

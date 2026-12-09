@@ -775,20 +775,28 @@ pub async fn run_job(
         Err(err) => {
             let reason = format!("{err:#}");
             if crate::browser_health::is_browser_launch_failure(&reason) {
-                // CHROME HEALTH rule 1: Chrome did not start on THIS Mac.
-                // That is the machine's fault, not the customer's: hand the
-                // job back (dispatch requeues it, attempt refunded) and block
-                // the node until Chrome starts again. Nothing was uploaded:
-                // the browser launches before any frame is rendered.
-                tracing::warn!(job_id = %job_id, "Chrome did not start; handing the job back");
-                crate::browser_health::mark_blocked(&reason, std::time::Instant::now());
-                let _ = tx.send(WorkerMessage::JobRejected(JobRejectedMessage {
-                    tenant,
-                    job_id,
-                    attempt,
-                    reason: RejectReason::NotAccepting,
-                }));
-                return JobOutcome::Failed;
+                // CHROME HEALTH rule 1: the text alone could come from the
+                // customer's composition, so check Chrome ourselves first.
+                // Nothing was uploaded: the browser launches before any
+                // frame is rendered.
+                match crate::browser_health::judge_launch_failure(&job_id, std::time::Instant::now)
+                    .await
+                {
+                    crate::browser_health::LaunchVerdict::HandBack => {
+                        tracing::warn!(job_id = %job_id, "Chrome can't start on this node; handing the job back");
+                        let _ = tx.send(WorkerMessage::JobRejected(JobRejectedMessage {
+                            tenant,
+                            job_id,
+                            attempt,
+                            reason: RejectReason::NotAccepting,
+                        }));
+                        return JobOutcome::Failed;
+                    }
+                    crate::browser_health::LaunchVerdict::FailBlocked => {
+                        tracing::warn!(job_id = %job_id, "Chrome can't start on this node; job already handed back once, failing it");
+                    }
+                    crate::browser_health::LaunchVerdict::Fail => {}
+                }
             }
             let _ = tx.send(WorkerMessage::JobFailed(JobFailedMessage {
                 tenant,

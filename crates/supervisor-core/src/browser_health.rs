@@ -10,9 +10,14 @@
 //! Three rules, all node-side (dispatch already requeues a refused job at no
 //! cost, even one that had started rendering):
 //!
-//! 1. **The job never dies of it.** A job whose browser could not launch is
+//! 1. **The job never dies of it.** When a job ends with Remotion's
+//!    "Failed to launch the browser process", the node test-starts the same
+//!    Chrome itself before believing it (the text alone could come from the
+//!    customer's own composition). Only if that check fails too is the job
 //!    reported as `jobRejected` (not `jobFailed`), so dispatch puts it back
-//!    in line with the attempt refunded.
+//!    in line with the attempt refunded. Each node hands a given job back at
+//!    most once; a second time it fails normally, so a job can never circle
+//!    the fleet for free.
 //! 2. **The node steps aside.** The node is then not available: it refuses
 //!    assignments and its heartbeat says `available: false`, so dispatch
 //!    stops choosing it. `decent status` says why.
@@ -74,12 +79,18 @@ struct State {
     blocked: Option<Blocked>,
     /// The browser the last job resolved, for the recovery probe.
     executable: Option<PathBuf>,
+    /// Jobs this node already handed back (rule 1 cap), newest last.
+    handed_back: Vec<String>,
 }
+
+/// How many handed-back job ids a node remembers.
+const HANDED_BACK_MEMORY: usize = 64;
 
 #[cfg(not(test))]
 static STATE: Mutex<State> = Mutex::new(State {
     blocked: None,
     executable: None,
+    handed_back: Vec::new(),
 });
 
 /// Run `f` on the node's state. Under test the state is per thread: every
@@ -121,6 +132,58 @@ fn short_reason(reason: &str) -> String {
 /// Remember the browser a job resolved, for later probes.
 pub fn remember_executable(executable: &Path) {
     with_state(|s| s.executable = Some(executable.to_path_buf()));
+}
+
+/// The browser the last job resolved, if any.
+pub fn current_executable() -> Option<PathBuf> {
+    with_state(|s| s.executable.clone())
+}
+
+/// Rule 1 cap: true the first time this node hands `job_id` back, false
+/// after that (the job then fails normally).
+pub fn take_hand_back(job_id: &str) -> bool {
+    with_state(|s| {
+        if s.handed_back.iter().any(|j| j == job_id) {
+            return false;
+        }
+        if s.handed_back.len() >= HANDED_BACK_MEMORY {
+            s.handed_back.remove(0);
+        }
+        s.handed_back.push(job_id.to_string());
+        true
+    })
+}
+
+/// What to do with a job whose runner reported a browser-launch failure.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LaunchVerdict {
+    /// Chrome really can't start here and this is the first hand-back of
+    /// this job on this node: send `jobRejected`, the node is blocked.
+    HandBack,
+    /// Chrome can't start here, but this node already handed this job back
+    /// once: send `jobFailed`; the node is still blocked.
+    FailBlocked,
+    /// Chrome starts fine (or there is no browser to check): the error is
+    /// the job's own. Send `jobFailed`; nothing is blocked.
+    Fail,
+}
+
+/// Rule 1: confirm a reported launch failure with our own check.
+pub async fn judge_launch_failure(job_id: &str, now: impl Fn() -> Instant) -> LaunchVerdict {
+    let Some(executable) = current_executable() else {
+        return LaunchVerdict::Fail;
+    };
+    match probe(&executable).await {
+        Ok(()) => LaunchVerdict::Fail,
+        Err(reason) => {
+            mark_blocked(&reason, now());
+            if take_hand_back(job_id) {
+                LaunchVerdict::HandBack
+            } else {
+                LaunchVerdict::FailBlocked
+            }
+        }
+    }
 }
 
 /// Rule 2: block the node. Keeps an existing block's backoff position.
@@ -225,13 +288,12 @@ pub fn find_cached_browser(root: &Path) -> Option<PathBuf> {
     for entry in entries.flatten() {
         let dir = entry.path();
         let marker = dir.join("executable");
-        let Ok(meta) = std::fs::metadata(&marker) else {
+        if !marker.exists() {
             continue;
-        };
-        let used = std::fs::metadata(&dir)
-            .and_then(|m| m.modified())
-            .or_else(|_| meta.modified())
-            .unwrap_or(std::time::UNIX_EPOCH);
+        }
+        // The cache's own last-use record (`.last-use`, touched on every
+        // cache hit), else the directory time.
+        let used = crate::cache::entry_last_use(&dir);
         if newest.as_ref().is_none_or(|(t, _)| used > *t) {
             newest = Some((used, dir));
         }
@@ -411,6 +473,63 @@ mod tests {
         // Once per process.
         assert!(!begin_startup_check(Path::new("/x/chrome"), t0));
         assert!(!is_blocked());
+        reset();
+    }
+
+    #[test]
+    fn a_job_is_handed_back_at_most_once_per_node() {
+        reset();
+        assert!(take_hand_back("job-a"));
+        assert!(!take_hand_back("job-a"));
+        assert!(take_hand_back("job-b"));
+        for i in 0..HANDED_BACK_MEMORY {
+            take_hand_back(&format!("filler-{i}"));
+        }
+        // The oldest are forgotten, so memory stays bounded.
+        assert!(with_state(|s| s.handed_back.len()) <= HANDED_BACK_MEMORY);
+        reset();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_launch_failure_is_believed_only_if_our_own_check_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        reset();
+        // No browser known: cannot confirm, so the job's own failure.
+        assert_eq!(
+            judge_launch_failure("j0", Instant::now).await,
+            LaunchVerdict::Fail
+        );
+        assert!(!is_blocked());
+
+        let dir = tempfile::tempdir().unwrap();
+        // Chrome that starts fine: a composition that merely THROWS the
+        // launch text must not hand back or block anything.
+        let good = dir.path().join("good-chrome");
+        std::fs::write(&good, "#!/bin/sh\necho '<html></html>'\n").unwrap();
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o755)).unwrap();
+        remember_executable(&good);
+        assert_eq!(
+            judge_launch_failure("j1", Instant::now).await,
+            LaunchVerdict::Fail
+        );
+        assert!(!is_blocked());
+
+        // Chrome that cannot start: hand back once, then fail, blocked both times.
+        let bad = dir.path().join("bad-chrome");
+        std::fs::write(&bad, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
+        remember_executable(&bad);
+        assert_eq!(
+            judge_launch_failure("j2", Instant::now).await,
+            LaunchVerdict::HandBack
+        );
+        assert!(is_blocked());
+        assert_eq!(
+            judge_launch_failure("j2", Instant::now).await,
+            LaunchVerdict::FailBlocked
+        );
+        assert!(is_blocked());
         reset();
     }
 

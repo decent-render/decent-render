@@ -171,7 +171,7 @@ pub(crate) fn dir_size(path: &Path) -> u64 {
 /// seconds), else the directory mtime — so marker-less legacy entries are
 /// evictable and ordered by their creation-ish time rather than pinned
 /// newest.
-fn entry_last_use(path: &Path) -> SystemTime {
+pub(crate) fn entry_last_use(path: &Path) -> SystemTime {
     if let Ok(text) = std::fs::read_to_string(path.join(LAST_USE_MARKER)) {
         if let Ok(secs) = text.trim().parse::<u64>() {
             if let Some(t) = UNIX_EPOCH.checked_add(Duration::from_secs(secs)) {

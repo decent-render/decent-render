@@ -764,8 +764,9 @@ async fn run_session(
             // Chrome did not start. Refusals of jobs that never started
             // carry another job id (or none is current) and change nothing.
             let mut handed_back = false;
+            let blocked = crate::browser_health::is_blocked();
             obs.update_status(|s| {
-                if s.current_job.as_ref().is_some_and(|j| j.id == r.job_id) {
+                if blocked && s.current_job.as_ref().is_some_and(|j| j.id == r.job_id) {
                     s.current_job = None;
                     handed_back = true;
                 }
