@@ -4,6 +4,13 @@ Notable changes to `@decent-render/protocol`. The package is versioned
 independently of the wire `PROTOCOL_VERSION` (which stays **2**); the wire format
 itself is governed by `fixtures/v2.json` (the shared Rust⇄TS contract).
 
+## [Unreleased]
+
+- **Runner stdout fixtures (runner-core 0.3.0)**: `fixtures/runner-stdout-v1.json`
+  gains accept and reject cases for `error.kind: "browser-launch"` and the
+  new `selfTest` event. Fixtures only; the wire protocol (`PROTOCOL_VERSION`
+  2) and the TS schemas of this package are unchanged.
+
 ## [0.2.1] — 2026-12-09
 
 - **Per-attempt delivery (driffs SDK-A2, 2026-10-09)** — `jobAssign` gains

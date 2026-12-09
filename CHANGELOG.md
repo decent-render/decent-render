@@ -14,22 +14,25 @@ The format follows Keep a Changelog and semantic versioning.
   2026-12-09 Mac-min-1 restarted after a crash with nobody logged in; the
   node still took a job, Chrome could not start ("Failed to launch the
   browser process"), and the job failed for the customer.
-  - The job is now handed back instead (`jobRejected`): dispatch puts it
-    back in line with the attempt refunded, and nobody is charged. The node
-    first test-starts Chrome itself, so a composition that merely throws
-    the same text still fails normally and blocks nothing. A node hands a
+  - With runner packages built on runner-core 0.3.0, the runner starts
+    Chrome first, through Remotion's own `openBrowser` with the render's
+    settings, and reports a failure there as its own error kind
+    (`browser-launch`) — before any customer code runs, so a composition
+    that merely throws the same text still fails normally.
+  - The node then hands the job back (`jobRejected`): dispatch puts it back
+    in line with the attempt refunded, and nobody is charged. A node hands a
     given job back at most once, so no job can circle the fleet for free.
   - The node then takes no jobs and tells dispatch so (heartbeat
     `available: false`). `decent status` says "Chrome can't start on this
     Mac … Logging in to the Mac's desktop usually fixes it", `decent doctor`
     shows a FAIL `chrome` line, and the TUI shows it in yellow.
-  - It recovers by itself: it test-starts Chrome headless on `about:blank`
-    (about a second, nothing rendered, nothing downloaded, never touching
-    the macOS keychain) after 1, 2, 5, 10
-    and then every 15 minutes, and takes jobs again on the first success.
-  - Once per start of the node, the same check runs against the cached
-    Chrome before the first job, so a Mac that restarted logged out steps
-    aside before taking work.
+  - It recovers by itself: it runs the runner package's self-test — one
+    tiny frame through the real render path, same Chrome and settings as a
+    job, nothing downloaded or uploaded — after 1, 2, 5, 10 and then every
+    15 minutes, and takes jobs again on the first pass. The same self-test
+    runs once when the node starts, before its first job. `decent status`
+    and `doctor` show the last result (time, duration, WebGPU yes/no).
+  - Older runner packages cannot self-test; the node then behaves as before.
   - No protocol change and no farm change: dispatch already requeues a
     refused job, including one that had started.
 

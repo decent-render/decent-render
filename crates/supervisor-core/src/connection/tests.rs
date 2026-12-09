@@ -861,129 +861,161 @@ echo '{"type":"error","message":"boom"}'
     let _ = std::fs::remove_dir_all(fail_dir);
 }
 
-/// CHROME HEALTH rule 1: a runner whose Chrome did not start (confirmed by
-/// the node's own check) hands the job back (`jobRejected`) and blocks the
-/// node; the same text while Chrome starts fine, and any other runner
-/// error, stay a `jobFailed` and block nothing.
+/// Run one job through `run_job` with a fake runner script; return the
+/// terminal frame.
 #[cfg(unix)]
-#[tokio::test]
-async fn a_chrome_launch_failure_hands_the_job_back_and_blocks_the_node() {
-    let _serial = crate::tests_support::PROCESS_TREE_TESTS.lock().await;
-    crate::browser_health::clear();
-    let pid = std::process::id();
-    // The node's own Chrome check must fail too before a hand-back: point
-    // it at a "Chrome" that cannot start.
-    let chrome_dir = tempfile::tempdir().unwrap();
-    let bad_chrome = chrome_dir.path().join("chrome");
-    std::fs::write(&bad_chrome, "#!/bin/sh\nexit 1\n").unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bad_chrome, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    crate::browser_health::remember_executable(&bad_chrome);
-
-    let sha = format!("test-no-chrome-{pid}");
-    let dir = seed_fake_payload(
-        &sha,
-        r#"#!/bin/sh
-echo '{"type":"error","message":"Failed to launch the browser process! Error: Closed with 0 signal: null"}'
-"#,
-    );
+async fn run_fake_job(job_id: &str, sha: &str) -> crate::protocol::WorkerMessage {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let (_c, cancel) = tokio::sync::oneshot::channel::<()>();
     crate::runner::run_job(
-        serde_json::from_str::<crate::protocol::JobAssignMessage>(&job_assign_json(
-            &format!("job-no-chrome-{pid}"),
-            &sha,
-        ))
-        .unwrap(),
+        serde_json::from_str::<crate::protocol::JobAssignMessage>(&job_assign_json(job_id, sha))
+            .unwrap(),
         cancel,
         tx,
         std::time::Duration::from_secs(30),
         1024 * 1024 * 1024,
     )
     .await;
-    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+    tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
         .await
         .expect("a terminal frame within 5s")
-        .expect("channel open");
-    match frame {
+        .expect("channel open")
+}
+
+/// CHROME HEALTH rule 1: a runner reporting `kind: browser-launch` (Chrome
+/// could not start, before any customer code ran) hands the job back
+/// (`jobRejected`) once per job and blocks the node; a second time the same
+/// job fails normally. The same TEXT without the kind (a composition's own
+/// error) is a plain `jobFailed` and blocks nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_chrome_launch_failure_hands_the_job_back_and_blocks_the_node() {
+    let _serial = crate::tests_support::PROCESS_TREE_TESTS.lock().await;
+    crate::browser_health::clear();
+    let pid = std::process::id();
+
+    let launch_sha = format!("test-no-chrome-{pid}");
+    let launch_dir = seed_fake_payload(
+        &launch_sha,
+        r#"#!/bin/sh
+echo '{"type":"error","message":"Chrome could not be started on this machine: Failed to launch the browser process!","kind":"browser-launch"}'
+exit 1
+"#,
+    );
+    let job = format!("job-no-chrome-{pid}");
+    match run_fake_job(&job, &launch_sha).await {
         crate::protocol::WorkerMessage::JobRejected(r) => {
-            assert_eq!(r.job_id, format!("job-no-chrome-{pid}"));
+            assert_eq!(r.job_id, job);
             assert_eq!(r.reason, crate::protocol::RejectReason::NotAccepting);
         }
         other => panic!("expected jobRejected, got {other:?}"),
     }
     assert!(crate::browser_health::is_blocked());
+    // The same job back on this node: fail it, so it cannot circle forever.
+    let again = run_fake_job(&job, &launch_sha).await;
+    assert!(
+        matches!(again, crate::protocol::WorkerMessage::JobFailed(_)),
+        "a second hand-back of the same job must fail it, got {again:?}"
+    );
+    assert!(crate::browser_health::is_blocked());
     crate::browser_health::clear();
 
-    // The same text thrown by a composition while Chrome starts fine is the
-    // job's own failure: jobFailed, nothing blocked.
-    let good_chrome = chrome_dir.path().join("good-chrome");
-    std::fs::write(&good_chrome, "#!/bin/sh\necho '<html></html>'\n").unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&good_chrome, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    crate::browser_health::remember_executable(&good_chrome);
-    let (tx3, mut rx3) = tokio::sync::mpsc::unbounded_channel();
-    let (_c3, cancel3) = tokio::sync::oneshot::channel::<()>();
-    crate::runner::run_job(
-        serde_json::from_str::<crate::protocol::JobAssignMessage>(&job_assign_json(
-            &format!("job-fake-launch-text-{pid}"),
-            &sha,
-        ))
-        .unwrap(),
-        cancel3,
-        tx3,
-        std::time::Duration::from_secs(30),
-        1024 * 1024 * 1024,
-    )
-    .await;
-    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), rx3.recv())
-        .await
-        .expect("a terminal frame within 5s")
-        .expect("channel open");
-    assert!(
-        matches!(frame, crate::protocol::WorkerMessage::JobFailed(_)),
-        "a composition's own launch text must fail normally, got {frame:?}"
-    );
-    assert!(!crate::browser_health::is_blocked());
-
-    // Any other runner error is the job's own failure.
-    let other_sha = format!("test-other-error-{pid}");
-    let other_dir = seed_fake_payload(
-        &other_sha,
+    // A composition that merely THROWS the launch text: no kind → jobFailed.
+    let text_sha = format!("test-launch-text-{pid}");
+    let text_dir = seed_fake_payload(
+        &text_sha,
         r#"#!/bin/sh
-echo '{"type":"error","message":"delayRender() timed out"}'
+echo '{"type":"error","message":"Failed to launch the browser process!"}'
+exit 1
 "#,
     );
-    let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
-    let (_c2, cancel2) = tokio::sync::oneshot::channel::<()>();
-    crate::runner::run_job(
-        serde_json::from_str::<crate::protocol::JobAssignMessage>(&job_assign_json(
-            &format!("job-other-error-{pid}"),
-            &other_sha,
-        ))
-        .unwrap(),
-        cancel2,
-        tx2,
-        std::time::Duration::from_secs(30),
-        1024 * 1024 * 1024,
-    )
-    .await;
-    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), rx2.recv())
-        .await
-        .expect("a terminal frame within 5s")
-        .expect("channel open");
+    let frame = run_fake_job(&format!("job-launch-text-{pid}"), &text_sha).await;
     assert!(
         matches!(frame, crate::protocol::WorkerMessage::JobFailed(_)),
-        "expected jobFailed, got {frame:?}"
+        "a composition's own error text must fail normally, got {frame:?}"
     );
     assert!(!crate::browser_health::is_blocked());
 
-    let _ = std::fs::remove_dir_all(dir);
-    let _ = std::fs::remove_dir_all(other_dir);
+    let _ = std::fs::remove_dir_all(launch_dir);
+    let _ = std::fs::remove_dir_all(text_dir);
+}
+
+/// CHROME HEALTH rule 3: the node's self-test runs the payload's runner with
+/// `DECENT_RUNNER_SELF_TEST=1`, no stdin, and reads its one `selfTest` event.
+/// A runner predating the self-test (no event) is "unsupported", not a
+/// failure.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_self_test_runs_the_payload_runner_and_reads_its_report() {
+    use crate::runner::{run_self_test, SelfTestFailureKind, SelfTestOutcome};
+    let _serial = crate::tests_support::PROCESS_TREE_TESTS.lock().await;
+    let pid = std::process::id();
+
+    let passed = seed_fake_payload(
+        &format!("test-selftest-pass-{pid}"),
+        r#"#!/bin/sh
+[ "$DECENT_RUNNER_SELF_TEST" = "1" ] || { echo '{"type":"error","message":"not in self-test mode"}'; exit 1; }
+read -r line && { echo '{"type":"error","message":"stdin must be closed"}'; exit 1; }
+echo '{"type":"selfTest","ok":true,"wallMs":1180,"webgpu":true}'
+"#,
+    );
+    assert_eq!(
+        run_self_test(&passed, None).await,
+        SelfTestOutcome::Passed {
+            wall_ms: 1180,
+            webgpu: Some(true)
+        }
+    );
+
+    let failed = seed_fake_payload(
+        &format!("test-selftest-fail-{pid}"),
+        r#"#!/bin/sh
+echo 'renderer chatter that is not JSON'
+echo '{"type":"selfTest","ok":false,"kind":"browser-launch","message":"Chrome could not be started on this machine","wallMs":8000}'
+exit 1
+"#,
+    );
+    assert_eq!(
+        run_self_test(&failed, None).await,
+        SelfTestOutcome::Failed {
+            kind: SelfTestFailureKind::BrowserLaunch,
+            message: "Chrome could not be started on this machine".into()
+        }
+    );
+
+    let old = seed_fake_payload(
+        &format!("test-selftest-old-{pid}"),
+        r#"#!/bin/sh
+echo '{"type":"error","message":"JSON Parse error: Unexpected EOF"}'
+exit 1
+"#,
+    );
+    assert!(matches!(
+        run_self_test(&old, None).await,
+        SelfTestOutcome::Unsupported(_)
+    ));
+
+    let missing = seed_fake_payload(
+        &format!("test-selftest-missing-{pid}"),
+        r#"#!/bin/sh
+echo '{"type":"selfTest","ok":false,"kind":"missing","message":"this runner package has no self-test project","wallMs":0}'
+exit 1
+"#,
+    );
+    assert!(matches!(
+        run_self_test(&missing, None).await,
+        SelfTestOutcome::Unsupported(_)
+    ));
+
+    let nothing = test_worker_root().join(format!("payloads/test-selftest-none-{pid}"));
+    assert!(matches!(
+        run_self_test(&nothing, None).await,
+        SelfTestOutcome::Unsupported(_)
+    ));
+
+    for dir in [passed, failed, old, missing] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 /// Workdirs (see `WorkDir::new`) still on disk for the given job id.

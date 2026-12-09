@@ -318,6 +318,8 @@ struct DaemonSnapshot {
     /// CHROME HEALTH: why Chrome can't start, while it can't. `None` for a
     /// healthy node or a daemon predating the line.
     browser_unavailable: Option<String>,
+    /// CHROME HEALTH: one line about the last self-test.
+    last_self_test: Option<String>,
     jobs_completed: u64,
     jobs_failed: u64,
     jobs_canceled: u64,
@@ -381,6 +383,9 @@ fn read_daemon_snapshot_from(path: &std::path::Path) -> Option<DaemonSnapshot> {
         locally_paused: val("locally_paused") == "true",
         dashboard_paused: val("dashboard_paused") == "true",
         browser_unavailable: Some(val("browser_unavailable"))
+            .filter(|v| !v.is_empty())
+            .map(str::to_string),
+        last_self_test: Some(val("last_self_test"))
             .filter(|v| !v.is_empty())
             .map(str::to_string),
         jobs_completed: val("jobs_completed").parse().unwrap_or(0),
@@ -1322,6 +1327,10 @@ async fn main() -> anyhow::Result<()> {
                                     .unwrap_or("")
                                     .replace('\n', " "),
                             );
+                            line(
+                                "last_self_test",
+                                &s.last_self_test.as_deref().unwrap_or("").replace('\n', " "),
+                            );
                             line("jobs_completed", &s.jobs_completed.to_string());
                             line("jobs_failed", &s.jobs_failed.to_string());
                             line("jobs_canceled", &s.jobs_canceled.to_string());
@@ -1653,6 +1662,9 @@ async fn main() -> anyhow::Result<()> {
                             s.browser_unavailable.as_deref()
                         )
                     );
+                    if let Some(test) = &s.last_self_test {
+                        println!("self-test   : {test}");
+                    }
                     println!(
                         "sleep       : {}",
                         sleep_line(s.available_keep_awake, on_battery_power())
@@ -2450,7 +2462,10 @@ fn chrome_check(snap: Option<&DaemonSnapshot>) -> Check {
         None => Check {
             name: "chrome",
             level: Level::Ok,
-            detail: "no Chrome problem reported".into(),
+            detail: match snap.and_then(|s| s.last_self_test.as_deref()) {
+                Some(test) => format!("no Chrome problem reported; last self-test {test}"),
+                None => "no Chrome problem reported".into(),
+            },
         },
     }
 }
@@ -3336,6 +3351,7 @@ mod helper_unit_tests {
             locally_paused: false,
             dashboard_paused: false,
             browser_unavailable: None,
+            last_self_test: None,
             jobs_completed: 0,
             jobs_failed: 0,
             jobs_canceled: 0,
@@ -3414,6 +3430,7 @@ mod daemon_status_tests {
             locally_paused: false,
             dashboard_paused: false,
             browser_unavailable: None,
+            last_self_test: None,
             jobs_completed: 0,
             jobs_failed: 0,
             jobs_canceled: 0,

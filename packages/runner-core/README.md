@@ -18,9 +18,9 @@ all. Each versioned runner app imports its own pinned renderer and hands it in:
 ```ts
 #!/usr/bin/env bun
 import {runRunner} from '@decent-render/runner-core';
-import {renderMedia, renderStill, selectComposition} from '@remotion/renderer';
+import {openBrowser, renderMedia, renderStill, selectComposition} from '@remotion/renderer';
 
-await runRunner({renderMedia, renderStill, selectComposition});
+await runRunner({openBrowser, renderMedia, renderStill, selectComposition});
 ```
 
 The `@remotion/renderer` import MUST stay in the app's entry file. That is what
@@ -106,3 +106,17 @@ from this repository.
 ## License
 
 Apache-2.0.
+
+## Chrome health and self-test (0.3.0)
+
+With `openBrowser` injected, every render attempt starts one Chrome through
+Remotion with the render's own settings and shares it with select + render.
+A Chrome that cannot start is reported as `{"type":"error","kind":"browser-launch"}`
+before any customer code runs, so the node hands the job back instead of
+failing it.
+
+`DECENT_RUNNER_SELF_TEST=1 ./decent-render-runner` renders frame 0 of the
+payload's `self-test/` project (composition `DecentSelfTest`, built into the
+payload at publish time) through the same path and prints one `selfTest`
+event. The node runs it when it starts and while it waits after Chrome failed
+to start.

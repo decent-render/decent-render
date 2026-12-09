@@ -255,33 +255,44 @@ impl CanceledJob {
 /// never stopped, has no teardown to witness, and already purged on its
 /// success path — acking it would fabricate a stop and silently deflate the
 /// complete-race rate Q19-iv measures.
-/// CHROME HEALTH, once a second: start a due Chrome check, and mirror the
-/// block into the status (with one log line per change).
+/// CHROME HEALTH, once a second: start a due self-test, and mirror the
+/// block and the last self-test into the status (one log line per change).
 fn browser_health_tick(obs: &Observability) {
     use crate::browser_health as bh;
-    if let Some(executable) = bh::claim_due_probe(Instant::now()) {
-        match executable {
-            Some(path) => {
+    if let Some(runtime) = bh::claim_due_check(Instant::now()) {
+        match runtime {
+            Some(runtime) => {
                 tokio::spawn(async move {
-                    let result = bh::probe(&path).await;
-                    match &result {
-                        Ok(()) => tracing::info!("Chrome check passed"),
-                        Err(e) => tracing::warn!(error = %e, "Chrome check failed"),
-                    }
-                    bh::finish_probe(result, Instant::now());
+                    let outcome = crate::runner::run_self_test(
+                        &runtime.payload_dir,
+                        runtime.browser.as_deref(),
+                    )
+                    .await;
+                    tracing::info!(?outcome, "self-test finished");
+                    bh::finish_check(&outcome, Instant::now(), std::time::SystemTime::now());
                 });
             }
-            // No browser known to test: lift the block after the backoff and
-            // let the next job be the test (a failure blocks again).
-            None => bh::finish_probe(Ok(()), Instant::now()),
+            // No payload known to test: lift the block and let the next job
+            // be the test (a launch failure blocks again).
+            None => bh::finish_check(
+                &crate::runner::SelfTestOutcome::Unsupported(
+                    "no runner package on this Mac yet".to_string(),
+                ),
+                Instant::now(),
+                std::time::SystemTime::now(),
+            ),
         }
     }
     let now_blocked = bh::blocked_reason();
+    let last = bh::last_self_test();
     let mut changed = None;
     obs.update_status(|s| {
         if s.browser_unavailable != now_blocked {
             changed = Some((s.browser_unavailable.is_some(), now_blocked.clone()));
             s.browser_unavailable = now_blocked.clone();
+        }
+        if s.last_self_test != last {
+            s.last_self_test = last.clone();
         }
     });
     match changed {
@@ -289,7 +300,9 @@ fn browser_health_tick(obs: &Observability) {
         Some((_, Some(reason))) => obs.log(LogLine::warn(format!(
             "Not taking jobs: Chrome can't start on this Mac ({reason})"
         ))),
-        Some((true, None)) => obs.log(LogLine::info("Chrome starts — taking jobs".to_string())),
+        Some((true, None)) => obs.log(LogLine::info(
+            "This Mac can render — taking jobs".to_string(),
+        )),
         _ => {}
     }
 }
@@ -801,19 +814,19 @@ async fn run_session(
     }
 
     obs.update_status(|s| s.connection = ConnectionState::Registered);
-    // CHROME HEALTH: once per process, test-start the cached Chrome before
-    // the first job (a Mac that restarted with nobody logged in steps aside
-    // here instead of failing its first job). Not under test: the tests'
-    // fake browsers are not Chrome (the check itself is unit-tested in
-    // browser_health).
+    // CHROME HEALTH: once per process, run the cached payload's self-test
+    // (one test frame) before the first job, so a Mac that restarted with
+    // nobody logged in steps aside here instead of failing its first job.
+    // Not under test: the tests' fake payloads have no self-test (the
+    // pieces are tested in browser_health and runner).
     #[cfg(not(test))]
-    if let Some(executable) = crate::runner::worker_root()
+    if let Some(runtime) = crate::runner::worker_root()
         .ok()
-        .and_then(|root| crate::browser_health::find_cached_browser(&root))
+        .and_then(|root| crate::browser_health::find_cached_runtime(&root))
     {
-        if crate::browser_health::begin_startup_check(&executable, Instant::now()) {
+        if crate::browser_health::begin_startup_check(runtime, Instant::now()) {
             obs.log(LogLine::info(
-                "Checking that Chrome starts on this Mac".to_string(),
+                "Checking that this Mac can render (one test frame)".to_string(),
             ));
         }
     }

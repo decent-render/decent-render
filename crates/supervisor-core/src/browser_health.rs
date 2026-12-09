@@ -1,4 +1,4 @@
-//! CHROME HEALTH (2026-12-09) — a node never takes a job it cannot start.
+//! CHROME HEALTH (2026-12-09) — a node never takes a job it cannot render.
 //!
 //! Observed on Mac-min-1: the Mac restarted after a crash, nobody logged in,
 //! and the system-mode node (`decent install --system`) still registered as
@@ -10,42 +10,43 @@
 //! Three rules, all node-side (dispatch already requeues a refused job at no
 //! cost, even one that had started rendering):
 //!
-//! 1. **The job never dies of it.** When a job ends with Remotion's
-//!    "Failed to launch the browser process", the node test-starts the same
-//!    Chrome itself before believing it (the text alone could come from the
-//!    customer's own composition). Only if that check fails too is the job
-//!    reported as `jobRejected` (not `jobFailed`), so dispatch puts it back
-//!    in line with the attempt refunded. Each node hands a given job back at
-//!    most once; a second time it fails normally, so a job can never circle
-//!    the fleet for free.
-//! 2. **The node steps aside.** The node is then not available: it refuses
-//!    assignments and its heartbeat says `available: false`, so dispatch
-//!    stops choosing it. `decent status` says why.
-//! 3. **It comes back by itself.** While blocked it test-starts the cached
-//!    Chrome (headless, `about:blank`, about a second) on a growing backoff
-//!    (1, 2, 5, 10, then every 15 minutes). The first success clears the
-//!    block. The same check runs once when the node registers, against the
-//!    most recently used cached browser, so a Mac that restarted logged out
-//!    steps aside before its first job instead of after it.
+//! 1. **The job never dies of it.** runner-core 0.3.0 starts Chrome FIRST,
+//!    through Remotion's own `openBrowser` with the render's settings, and
+//!    reports a failure there as `{"type":"error","kind":"browser-launch"}`
+//!    — before any customer code ran, so it is the machine's fault, never
+//!    the job's (a composition throwing the same text is a plain error). The
+//!    node then hands the job back (`jobRejected`; dispatch requeues it with
+//!    the attempt refunded) — at most once per job per node, so a job can
+//!    never circle the fleet for free.
+//! 2. **The node steps aside.** It refuses assignments and its heartbeat
+//!    says `available: false`, so dispatch stops choosing it. `decent
+//!    status`, `doctor` and the TUI say why.
+//! 3. **It comes back by itself.** It runs the payload runner's SELF-TEST
+//!    (`DECENT_RUNNER_SELF_TEST=1`: one tiny frame through the real render
+//!    path — same runner, Chrome, settings and cleanup as a job; see
+//!    `runner::run_self_test`) after 1, 2, 5, 10, then every 15 minutes, and
+//!    takes jobs again on the first pass. The same self-test runs once per
+//!    node start, before the first job, so a Mac that restarted logged out
+//!    steps aside before taking work.
 //!
-//! The probe cannot prove a render would work (only a render can); a probe
-//! that passes while renders still fail is caught by rule 1 again, and the
-//! growing backoff keeps that loop cheap.
+//! The check is deliberately NOT a hand-made `chrome --headless` command:
+//! Remotion starts Chrome with dozens of settings (graphics, sandbox,
+//! keychain…), and an imitation can pass while renders fail — or, as seen on
+//! 2026-12-09, pop a "Chromium Safe Storage" keychain dialog at the operator.
 //!
-//! State is process-global (like `keepawake`): the runner task that sees
-//! the failure and the connection loop that refuses work are different
-//! tasks, and there is exactly one node per process.
+//! State is process-global (like `keepawake`): the runner task that sees the
+//! failure and the connection loop that refuses work are different tasks,
+//! and there is exactly one node per process. Under test it is per thread
+//! (every test runs on its own current-thread runtime).
 
 use std::path::{Path, PathBuf};
 #[cfg(not(test))]
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-/// Remotion's (puppeteer's) message when Chrome did not start. Matched on
-/// the runner's failure text; stable across Remotion 4.x.
-const LAUNCH_FAILURE_MARKER: &str = "failed to launch the browser process";
+use crate::runner::{SelfTestFailureKind, SelfTestOutcome};
 
-/// Probe backoff while blocked: 1, 2, 5, 10 minutes, then every 15.
+/// Self-test backoff while blocked: 1, 2, 5, 10 minutes, then every 15.
 const BACKOFF: [Duration; 5] = [
     Duration::from_secs(60),
     Duration::from_secs(120),
@@ -54,48 +55,53 @@ const BACKOFF: [Duration; 5] = [
     Duration::from_secs(900),
 ];
 
-/// A probe that has not finished in this long counts as failed.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// The reason shown while the once-per-process startup check runs.
-pub const CHECKING_REASON: &str = "Checking that Chrome starts";
+/// The reason shown while the once-per-start self-test runs.
+pub const CHECKING_REASON: &str = "Checking that this Mac can render";
 
 /// The sentence `decent status` shows while blocked.
 pub const BLOCKED_SENTENCE: &str =
     "Chrome can't start on this Mac, so it takes no jobs. Logging in to the Mac's desktop usually fixes it; the node checks again by itself.";
 
+/// How many handed-back job ids a node remembers.
+const HANDED_BACK_MEMORY: usize = 64;
+
+/// What a self-test needs: the payload (its runner and self-test project)
+/// and the browser the node resolved for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Runtime {
+    pub payload_dir: PathBuf,
+    pub browser: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone)]
 struct Blocked {
     /// Short reason, never a URL or a secret (first line of the error).
     reason: String,
-    /// Probes tried since the block began.
-    probes: usize,
-    next_probe: Instant,
-    probe_running: bool,
+    /// Self-tests tried since the block began.
+    checks: usize,
+    next_check: Instant,
+    check_running: bool,
 }
 
 #[derive(Debug, Default)]
 struct State {
     blocked: Option<Blocked>,
-    /// The browser the last job resolved, for the recovery probe.
-    executable: Option<PathBuf>,
+    /// The payload + browser the last job used, for self-tests.
+    runtime: Option<Runtime>,
     /// Jobs this node already handed back (rule 1 cap), newest last.
     handed_back: Vec<String>,
+    /// One line about the last self-test, for status and doctor.
+    last_self_test: Option<String>,
 }
-
-/// How many handed-back job ids a node remembers.
-const HANDED_BACK_MEMORY: usize = 64;
 
 #[cfg(not(test))]
 static STATE: Mutex<State> = Mutex::new(State {
     blocked: None,
-    executable: None,
+    runtime: None,
     handed_back: Vec::new(),
+    last_self_test: None,
 });
 
-/// Run `f` on the node's state. Under test the state is per thread: every
-/// test runs on its own current-thread runtime, so a test that blocks the
-/// node cannot make a neighbouring test's node refuse its jobs.
 #[cfg(not(test))]
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     let mut guard = STATE
@@ -114,11 +120,6 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with(|s| f(&mut s.borrow_mut()))
 }
 
-/// True when a runner failure means "Chrome did not start" (rule 1).
-pub fn is_browser_launch_failure(reason: &str) -> bool {
-    reason.to_ascii_lowercase().contains(LAUNCH_FAILURE_MARKER)
-}
-
 /// The first line of an error, trimmed and capped, for status and logs.
 fn short_reason(reason: &str) -> String {
     let first = reason
@@ -129,19 +130,21 @@ fn short_reason(reason: &str) -> String {
     first.chars().take(160).collect()
 }
 
-/// Remember the browser a job resolved, for later probes.
-pub fn remember_executable(executable: &Path) {
-    with_state(|s| s.executable = Some(executable.to_path_buf()));
+/// Remember the payload + browser a job used, for later self-tests.
+pub fn remember_runtime(payload_dir: &Path, browser: Option<&Path>) {
+    with_state(|s| {
+        s.runtime = Some(Runtime {
+            payload_dir: payload_dir.to_path_buf(),
+            browser: browser.map(Path::to_path_buf),
+        })
+    });
 }
 
-/// The browser the last job resolved, if any.
-pub fn current_executable() -> Option<PathBuf> {
-    with_state(|s| s.executable.clone())
-}
-
-/// Rule 1 cap: true the first time this node hands `job_id` back, false
-/// after that (the job then fails normally).
-pub fn take_hand_back(job_id: &str) -> bool {
+/// Rule 1 + 2: a job's runner reported `kind: browser-launch`. Blocks the
+/// node and returns true the first time this node sees `job_id` (hand it
+/// back), false after that (fail it normally — the node stays blocked).
+pub fn on_browser_launch_failure(job_id: &str, reason: &str, now: Instant) -> bool {
+    mark_blocked(reason, now);
     with_state(|s| {
         if s.handed_back.iter().any(|j| j == job_id) {
             return false;
@@ -154,47 +157,15 @@ pub fn take_hand_back(job_id: &str) -> bool {
     })
 }
 
-/// What to do with a job whose runner reported a browser-launch failure.
-#[derive(Debug, PartialEq, Eq)]
-pub enum LaunchVerdict {
-    /// Chrome really can't start here and this is the first hand-back of
-    /// this job on this node: send `jobRejected`, the node is blocked.
-    HandBack,
-    /// Chrome can't start here, but this node already handed this job back
-    /// once: send `jobFailed`; the node is still blocked.
-    FailBlocked,
-    /// Chrome starts fine (or there is no browser to check): the error is
-    /// the job's own. Send `jobFailed`; nothing is blocked.
-    Fail,
-}
-
-/// Rule 1: confirm a reported launch failure with our own check.
-pub async fn judge_launch_failure(job_id: &str, now: impl Fn() -> Instant) -> LaunchVerdict {
-    let Some(executable) = current_executable() else {
-        return LaunchVerdict::Fail;
-    };
-    match probe(&executable).await {
-        Ok(()) => LaunchVerdict::Fail,
-        Err(reason) => {
-            mark_blocked(&reason, now());
-            if take_hand_back(job_id) {
-                LaunchVerdict::HandBack
-            } else {
-                LaunchVerdict::FailBlocked
-            }
-        }
-    }
-}
-
 /// Rule 2: block the node. Keeps an existing block's backoff position.
 pub fn mark_blocked(reason: &str, now: Instant) {
     with_state(|s| {
         if s.blocked.is_none() {
             s.blocked = Some(Blocked {
                 reason: short_reason(reason),
-                probes: 0,
-                next_probe: now + BACKOFF[0],
-                probe_running: false,
+                checks: 0,
+                next_check: now + BACKOFF[0],
+                check_running: false,
             });
         }
     });
@@ -210,49 +181,107 @@ pub fn blocked_reason() -> Option<String> {
     with_state(|s| s.blocked.as_ref().map(|b| b.reason.clone()))
 }
 
-/// Clear the block (a probe passed).
+/// One line about the last self-test (for status and doctor).
+pub fn last_self_test() -> Option<String> {
+    with_state(|s| s.last_self_test.clone())
+}
+
+/// Clear the block.
 pub fn clear() {
     with_state(|s| s.blocked = None);
 }
 
-/// When blocked and a probe is due and none is running, claim it: returns
-/// the executable to probe (or `None` inside `Some` when no browser is
-/// known — the caller then lifts the block after the backoff, letting the
-/// next job be the test; rule 1 catches it if it fails again).
-pub fn claim_due_probe(now: Instant) -> Option<Option<PathBuf>> {
+/// When blocked and a self-test is due and none is running, claim it and
+/// return what to test (`None` inside `Some`: no payload known yet — the
+/// caller lifts the block and lets the next job be the test; rule 1 catches
+/// it if Chrome still cannot start).
+pub fn claim_due_check(now: Instant) -> Option<Option<Runtime>> {
     with_state(|s| {
-        let executable = s.executable.clone();
+        let runtime = s.runtime.clone();
         let b = s.blocked.as_mut()?;
-        if b.probe_running || now < b.next_probe {
+        if b.check_running || now < b.next_check {
             return None;
         }
-        b.probe_running = true;
-        Some(executable)
+        b.check_running = true;
+        Some(runtime)
     })
 }
 
-/// Record a finished probe. Success clears the block; failure keeps it,
-/// names the probe's reason, and schedules the next probe on the backoff.
-pub fn finish_probe(result: Result<(), String>, now: Instant) {
+/// Record a finished self-test. Passed (or a payload that cannot self-test)
+/// clears the block; a failure keeps it, names the reason, and schedules the
+/// next check on the backoff.
+pub fn finish_check(outcome: &SelfTestOutcome, now: Instant, at: SystemTime) {
+    let summary = summarize(outcome, at);
     with_state(|s| {
-        let Err(reason) = result else {
-            s.blocked = None;
-            return;
-        };
-        if let Some(b) = s.blocked.as_mut() {
-            b.probe_running = false;
-            b.reason = short_reason(&reason);
-            b.probes += 1;
-            b.next_probe = now + BACKOFF[b.probes.min(BACKOFF.len() - 1)];
+        s.last_self_test = Some(summary);
+        match outcome {
+            SelfTestOutcome::Passed { .. } | SelfTestOutcome::Unsupported(_) => s.blocked = None,
+            SelfTestOutcome::Failed { message, .. } => {
+                if let Some(b) = s.blocked.as_mut() {
+                    b.check_running = false;
+                    b.reason = short_reason(message);
+                    b.checks += 1;
+                    b.next_check = now + BACKOFF[b.checks.min(BACKOFF.len() - 1)];
+                }
+            }
         }
     });
 }
 
-/// Once per process (the daemon starts at boot): block the node while the
-/// cached Chrome is test-started, so a Mac that restarted with nobody
-/// logged in steps aside BEFORE its first job. Returns false (and blocks
-/// nothing) when it already ran or no browser is cached yet.
-pub fn begin_startup_check(executable: &Path, now: Instant) -> bool {
+/// `2026-12-09 14:03 UTC` for a time (civil-from-days, no date library).
+fn utc_minute(at: SystemTime) -> String {
+    let secs = at
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let (hour, minute) = ((secs % 86_400) / 3600, (secs % 3600) / 60);
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
+}
+
+/// One plain line about a self-test, with its time.
+fn summarize(outcome: &SelfTestOutcome, at: SystemTime) -> String {
+    let when = utc_minute(at);
+    match outcome {
+        SelfTestOutcome::Passed { wall_ms, webgpu } => format!(
+            "passed in {:.1} s, WebGPU {} (at {when})",
+            *wall_ms as f64 / 1000.0,
+            match webgpu {
+                Some(true) => "yes",
+                Some(false) => "no",
+                None => "unknown",
+            }
+        ),
+        SelfTestOutcome::Failed { kind, message } => format!(
+            "failed ({}): {} (at {when})",
+            match kind {
+                SelfTestFailureKind::BrowserLaunch => "Chrome did not start",
+                SelfTestFailureKind::Render => "the test frame did not render",
+                SelfTestFailureKind::Missing => "no self-test",
+            },
+            short_reason(message)
+        ),
+        SelfTestOutcome::Unsupported(why) => {
+            format!("not available: {} (at {when})", short_reason(why))
+        }
+    }
+}
+
+/// Once per process (the daemon starts at boot): block the node until the
+/// self-test of the most recently used cached payload passes, so a Mac that
+/// restarted with nobody logged in steps aside BEFORE its first job.
+/// Returns false (and blocks nothing) when it already ran.
+pub fn begin_startup_check(runtime: Runtime, now: Instant) -> bool {
     #[cfg(not(test))]
     static RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     #[cfg(not(test))]
@@ -268,134 +297,40 @@ pub fn begin_startup_check(executable: &Path, now: Instant) -> bool {
         return false;
     }
     with_state(|s| {
-        s.executable = Some(executable.to_path_buf());
+        s.runtime = Some(runtime);
         if s.blocked.is_none() {
             s.blocked = Some(Blocked {
                 reason: CHECKING_REASON.to_string(),
-                probes: 0,
-                next_probe: now,
-                probe_running: false,
+                checks: 0,
+                next_check: now,
+                check_running: false,
             });
         }
     });
     true
 }
 
-/// The most recently used cached browser under `root/browsers`, if any.
-pub fn find_cached_browser(root: &Path) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(root.join("browsers")).ok()?;
-    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        let marker = dir.join("executable");
-        if !marker.exists() {
-            continue;
-        }
-        // The cache's own last-use record (`.last-use`, touched on every
-        // cache hit), else the directory time.
-        let used = crate::cache::entry_last_use(&dir);
-        if newest.as_ref().is_none_or(|(t, _)| used > *t) {
-            newest = Some((used, dir));
-        }
-    }
-    let (_, dir) = newest?;
-    crate::runner::browser_executable_in(&dir).ok()
+/// The most recently used complete cache entry of `kind` under `root`
+/// (by the cache's own `.last-use` record, else the directory time).
+fn most_recent(root: &Path, kind: &str, marker: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(root.join(kind)).ok()?;
+    entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|dir| dir.join(marker).exists())
+        .max_by_key(|dir| crate::cache::entry_last_use(dir))
 }
 
-/// Rule 3: start Chrome headless on `about:blank` and wait for the page.
-/// Passing = the DOM appears on stdout. Chrome is then stopped by us: it
-/// prints the page within about a second but can hang ~10 s in its own
-/// shutdown and exit non-zero ("Teardown watchdog expired", seen with
-/// Chrome for Testing 158 on macOS), so the exit status says nothing about
-/// whether it started. Never renders, never touches the network, uses a
-/// throwaway profile directory.
-pub async fn probe(executable: &Path) -> Result<(), String> {
-    use tokio::io::AsyncReadExt;
-    let profile = tempfile_dir().map_err(|e| format!("no temp dir for the Chrome check: {e}"))?;
-    let result = async {
-        let mut command = tokio::process::Command::new(executable);
-        // Its own process group, so stopping it below also stops Chrome's
-        // helper processes (renderer, GPU, crashpad), not just the parent.
-        #[cfg(unix)]
-        command.process_group(0);
-        let mut child = command
-            .arg("--headless=new")
-            .arg("--no-first-run")
-            .arg("--no-default-browser-check")
-            .arg("--disable-extensions")
-            // Never touch the macOS keychain: without these Chrome asks for
-            // "Chromium Safe Storage" and the logged-in user gets a password
-            // dialog on every check (Remotion passes the same two flags).
-            .arg("--use-mock-keychain")
-            .arg("--password-store=basic")
-            .arg(format!("--user-data-dir={}", profile.display()))
-            .arg("--dump-dom")
-            .arg("about:blank")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| format!("Chrome could not be started: {e}"))?;
-        let mut stdout = child.stdout.take().ok_or("Chrome gave no output")?;
-        let read_page = async {
-            let mut seen = Vec::new();
-            let mut buf = [0u8; 4096];
-            loop {
-                let n = stdout.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return false;
-                }
-                seen.extend_from_slice(&buf[..n]);
-                if String::from_utf8_lossy(&seen)
-                    .to_ascii_lowercase()
-                    .contains("<html")
-                {
-                    return true;
-                }
-            }
-        };
-        let outcome = tokio::time::timeout(PROBE_TIMEOUT, read_page).await;
-        // Stop the whole group: SIGKILL to the group id (= the parent's pid).
-        #[cfg(unix)]
-        if let Some(pid) = child.id() {
-            // SAFETY: plain kill(2) on a process group we created above.
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
-            }
-        }
-        let _ = child.start_kill();
-        let status = child.wait().await.ok();
-        match outcome {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(format!(
-                "Chrome exited ({}) without opening a page",
-                status
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "unknown status".into())
-            )),
-            Err(_) => Err(format!(
-                "Chrome did not open a page within {} seconds",
-                PROBE_TIMEOUT.as_secs()
-            )),
-        }
-    }
-    .await;
-    let _ = std::fs::remove_dir_all(&profile);
-    result
-}
-
-fn tempfile_dir() -> std::io::Result<PathBuf> {
-    let dir = std::env::temp_dir().join(format!(
-        "decent-chrome-check-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
+/// What the startup self-test should use: the most recently used cached
+/// payload and browser. `None` until the node has run at least one job.
+pub fn find_cached_runtime(root: &Path) -> Option<Runtime> {
+    let payload_dir = most_recent(root, "payloads", "decent-render-runner")?;
+    let browser = most_recent(root, "browsers", "executable")
+        .and_then(|dir| crate::runner::browser_executable_in(&dir).ok());
+    Some(Runtime {
+        payload_dir,
+        browser,
+    })
 }
 
 #[cfg(test)]
@@ -406,18 +341,28 @@ mod tests {
         with_state(|s| *s = State::default());
     }
 
+    fn runtime(name: &str) -> Runtime {
+        Runtime {
+            payload_dir: PathBuf::from(format!("/p/{name}")),
+            browser: Some(PathBuf::from("/b/chrome")),
+        }
+    }
+
+    fn failed(message: &str) -> SelfTestOutcome {
+        SelfTestOutcome::Failed {
+            kind: SelfTestFailureKind::BrowserLaunch,
+            message: message.to_string(),
+        }
+    }
+
     #[test]
-    fn recognises_remotions_launch_failure_only() {
-        assert!(is_browser_launch_failure(
-            "Failed to launch the browser process!\nError: Closed with 0 signal: null"
-        ));
-        assert!(is_browser_launch_failure(
-            "runner: failed to launch the browser process"
-        ));
-        assert!(!is_browser_launch_failure(
-            "delayRender() timed out after 30000ms"
-        ));
-        assert!(!is_browser_launch_failure("Composition Main not found"));
+    fn utc_minute_formats_known_instants() {
+        let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        assert_eq!(utc_minute(at(0)), "1970-01-01 00:00 UTC");
+        // 2026-12-09 12:37:05 UTC (the caller-storage test render).
+        assert_eq!(utc_minute(at(1_796_819_825)), "2026-12-09 12:37 UTC");
+        // A leap day.
+        assert_eq!(utc_minute(at(1_709_208_000)), "2024-02-29 12:00 UTC");
     }
 
     #[test]
@@ -428,113 +373,81 @@ mod tests {
     }
 
     #[test]
-    fn block_backoff_and_recovery() {
+    fn a_launch_failure_blocks_and_hands_a_job_back_once() {
         reset();
         let t0 = Instant::now();
-        assert!(!is_blocked());
-        mark_blocked("Failed to launch the browser process!\nstack", t0);
+        assert!(on_browser_launch_failure(
+            "job-a",
+            "Chrome could not be started\nstack",
+            t0
+        ));
         assert!(is_blocked());
         assert_eq!(
             blocked_reason().as_deref(),
-            Some("Failed to launch the browser process!")
+            Some("Chrome could not be started")
         );
-        // Not due before the first backoff step.
-        assert!(claim_due_probe(t0).is_none());
-        let t1 = t0 + BACKOFF[0];
-        remember_executable(Path::new("/x/chrome"));
-        assert_eq!(claim_due_probe(t1), Some(Some(PathBuf::from("/x/chrome"))));
-        // Only one probe at a time.
-        assert!(claim_due_probe(t1).is_none());
-        // A failed probe moves to the next step and names its reason.
-        finish_probe(Err("Chrome exited without opening a page".into()), t1);
+        // The same job again: fail it normally, still blocked.
+        assert!(!on_browser_launch_failure("job-a", "again", t0));
         assert!(is_blocked());
-        assert_eq!(
-            blocked_reason().as_deref(),
-            Some("Chrome exited without opening a page")
-        );
-        assert!(claim_due_probe(t1 + BACKOFF[0]).is_none());
-        // A second mark does not reset the block.
-        mark_blocked("again", t1);
-        assert_eq!(
-            blocked_reason().as_deref(),
-            Some("Chrome exited without opening a page")
-        );
-        assert!(claim_due_probe(t1 + BACKOFF[1]).is_some());
-        // A passing probe clears it.
-        finish_probe(Ok(()), t1 + BACKOFF[1]);
-        assert!(!is_blocked());
-        reset();
-    }
-
-    #[test]
-    fn startup_check_blocks_once_until_the_probe_passes() {
-        reset();
-        let t0 = Instant::now();
-        assert!(begin_startup_check(Path::new("/x/chrome"), t0));
-        assert!(is_blocked());
-        assert_eq!(claim_due_probe(t0), Some(Some(PathBuf::from("/x/chrome"))));
-        finish_probe(Ok(()), t0);
-        assert!(!is_blocked());
-        // Once per process.
-        assert!(!begin_startup_check(Path::new("/x/chrome"), t0));
-        assert!(!is_blocked());
-        reset();
-    }
-
-    #[test]
-    fn a_job_is_handed_back_at_most_once_per_node() {
-        reset();
-        assert!(take_hand_back("job-a"));
-        assert!(!take_hand_back("job-a"));
-        assert!(take_hand_back("job-b"));
-        for i in 0..HANDED_BACK_MEMORY {
-            take_hand_back(&format!("filler-{i}"));
+        assert!(on_browser_launch_failure("job-b", "again", t0));
+        // Memory stays bounded.
+        for i in 0..(HANDED_BACK_MEMORY * 2) {
+            on_browser_launch_failure(&format!("filler-{i}"), "x", t0);
         }
-        // The oldest are forgotten, so memory stays bounded.
         assert!(with_state(|s| s.handed_back.len()) <= HANDED_BACK_MEMORY);
         reset();
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_launch_failure_is_believed_only_if_our_own_check_fails() {
-        use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn checks_follow_the_backoff_and_a_pass_clears_the_block() {
         reset();
-        // No browser known: cannot confirm, so the job's own failure.
+        let t0 = Instant::now();
+        remember_runtime(Path::new("/p/x"), Some(Path::new("/b/chrome")));
+        mark_blocked("Chrome could not be started", t0);
+        assert!(claim_due_check(t0).is_none(), "not due before 1 minute");
+        let t1 = t0 + BACKOFF[0];
         assert_eq!(
-            judge_launch_failure("j0", Instant::now).await,
-            LaunchVerdict::Fail
+            claim_due_check(t1),
+            Some(Some(Runtime {
+                payload_dir: PathBuf::from("/p/x"),
+                browser: Some(PathBuf::from("/b/chrome"))
+            }))
+        );
+        assert!(claim_due_check(t1).is_none(), "one check at a time");
+        finish_check(&failed("still no Chrome"), t1, SystemTime::now());
+        assert_eq!(blocked_reason().as_deref(), Some("still no Chrome"));
+        assert!(last_self_test()
+            .unwrap()
+            .starts_with("failed (Chrome did not start)"));
+        assert!(claim_due_check(t1 + BACKOFF[0]).is_none());
+        assert!(claim_due_check(t1 + BACKOFF[1]).is_some());
+        finish_check(
+            &SelfTestOutcome::Passed {
+                wall_ms: 1200,
+                webgpu: Some(true),
+            },
+            t1 + BACKOFF[1],
+            SystemTime::now(),
         );
         assert!(!is_blocked());
+        assert!(last_self_test()
+            .unwrap()
+            .starts_with("passed in 1.2 s, WebGPU yes"));
+        reset();
+    }
 
-        let dir = tempfile::tempdir().unwrap();
-        // Chrome that starts fine: a composition that merely THROWS the
-        // launch text must not hand back or block anything.
-        let good = dir.path().join("good-chrome");
-        std::fs::write(&good, "#!/bin/sh\necho '<html></html>'\n").unwrap();
-        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o755)).unwrap();
-        remember_executable(&good);
-        assert_eq!(
-            judge_launch_failure("j1", Instant::now).await,
-            LaunchVerdict::Fail
+    #[test]
+    fn a_payload_that_cannot_self_test_lifts_the_block() {
+        reset();
+        let t0 = Instant::now();
+        mark_blocked("x", t0);
+        assert!(claim_due_check(t0 + BACKOFF[0]).is_some());
+        finish_check(
+            &SelfTestOutcome::Unsupported("runner-core before 0.3.0".into()),
+            t0,
+            SystemTime::now(),
         );
         assert!(!is_blocked());
-
-        // Chrome that cannot start: hand back once, then fail, blocked both times.
-        let bad = dir.path().join("bad-chrome");
-        std::fs::write(&bad, "#!/bin/sh\nexit 1\n").unwrap();
-        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
-        remember_executable(&bad);
-        assert_eq!(
-            judge_launch_failure("j2", Instant::now).await,
-            LaunchVerdict::HandBack
-        );
-        assert!(is_blocked());
-        assert_eq!(
-            judge_launch_failure("j2", Instant::now).await,
-            LaunchVerdict::FailBlocked
-        );
-        assert!(is_blocked());
         reset();
     }
 
@@ -542,111 +455,63 @@ mod tests {
     fn backoff_caps_at_fifteen_minutes() {
         reset();
         let mut t = Instant::now();
-        mark_blocked("Failed to launch the browser process", t);
+        mark_blocked("x", t);
         for _ in 0..10 {
             t += Duration::from_secs(3600);
-            assert!(claim_due_probe(t).is_some());
-            finish_probe(Err("no page".into()), t);
+            assert!(claim_due_check(t).is_some());
+            finish_check(&failed("no"), t, SystemTime::now());
         }
-        assert!(claim_due_probe(t + Duration::from_secs(899)).is_none());
-        assert!(claim_due_probe(t + Duration::from_secs(900)).is_some());
+        assert!(claim_due_check(t + Duration::from_secs(899)).is_none());
+        assert!(claim_due_check(t + Duration::from_secs(900)).is_some());
         reset();
     }
 
     #[test]
-    fn finds_the_most_recent_cached_browser() {
-        let root = tempfile::tempdir().unwrap();
-        assert!(find_cached_browser(root.path()).is_none());
-        for (sha, rel) in [("old", "bin/old-chrome"), ("new", "bin/new-chrome")] {
-            let dir = root.path().join("browsers").join(sha);
-            std::fs::create_dir_all(dir.join("bin")).unwrap();
-            std::fs::write(dir.join(rel), b"").unwrap();
-            std::fs::write(dir.join("executable"), rel).unwrap();
-            std::thread::sleep(Duration::from_millis(20));
-            // Touch the directory so its mtime orders the two.
-            std::fs::write(dir.join(".touch"), b"").unwrap();
-        }
-        // A torn entry without the marker is ignored.
-        std::fs::create_dir_all(root.path().join("browsers/torn")).unwrap();
-        let found = find_cached_browser(root.path()).unwrap();
-        assert!(found.ends_with("bin/new-chrome"), "{}", found.display());
-    }
-
-    #[tokio::test]
-    async fn probe_reports_a_missing_or_failing_binary() {
-        let err = probe(Path::new("/nonexistent/chrome")).await.unwrap_err();
-        assert!(err.contains("could not be started"), "{err}");
-        // `false` exits non-zero without printing a page.
-        let err = probe(Path::new("/usr/bin/false")).await.unwrap_err();
-        assert!(err.contains("without opening a page"), "{err}");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn probe_passes_on_the_page_even_if_chrome_hangs_on_exit() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let fake = dir.path().join("chrome");
-        std::fs::write(
-            &fake,
-            "#!/bin/sh\necho '<html><head></head><body></body></html>'\nsleep 20\nexit 2\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let started = Instant::now();
-        probe(&fake).await.unwrap();
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "{:?}",
-            started.elapsed()
+    fn startup_check_blocks_once_until_the_self_test_passes() {
+        reset();
+        let t0 = Instant::now();
+        assert!(begin_startup_check(runtime("a"), t0));
+        assert_eq!(blocked_reason().as_deref(), Some(CHECKING_REASON));
+        assert_eq!(claim_due_check(t0), Some(Some(runtime("a"))));
+        finish_check(
+            &SelfTestOutcome::Passed {
+                wall_ms: 900,
+                webgpu: None,
+            },
+            t0,
+            SystemTime::now(),
         );
+        assert!(!is_blocked());
+        assert!(!begin_startup_check(runtime("a"), t0), "once per process");
+        reset();
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn probe_never_touches_the_keychain() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let args = dir.path().join("args");
-        let fake = dir.path().join("chrome");
-        std::fs::write(
-            &fake,
-            format!(
-                "#!/bin/sh\necho \"$@\" > '{}'\necho '<html></html>'\n",
-                args.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        probe(&fake).await.unwrap();
-        let seen = std::fs::read_to_string(&args).unwrap();
-        assert!(seen.contains("--use-mock-keychain"), "{seen}");
-        assert!(seen.contains("--password-store=basic"), "{seen}");
-    }
-
-    /// Manual: `DECENT_TEST_CHROME=<path to Chrome for Testing> cargo test
-    /// -p supervisor-core real_chrome -- --ignored --nocapture`.
-    #[tokio::test]
-    #[ignore = "needs a real Chrome; run by hand"]
-    async fn real_chrome_passes_quickly() {
-        let path = std::env::var("DECENT_TEST_CHROME").expect("DECENT_TEST_CHROME");
-        let started = Instant::now();
-        probe(Path::new(&path)).await.unwrap();
-        println!("real Chrome check passed in {:?}", started.elapsed());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn probe_passes_when_the_page_is_printed() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let fake = dir.path().join("chrome");
-        std::fs::write(
-            &fake,
-            "#!/bin/sh\necho '<html><head></head><body></body></html>'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        probe(&fake).await.unwrap();
+    #[test]
+    fn finds_the_most_recently_used_payload_and_browser() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(find_cached_runtime(root.path()).is_none());
+        let seed = |kind: &str, sha: &str, marker: &str, last_use: u64| {
+            let dir = root.path().join(kind).join(sha);
+            std::fs::create_dir_all(dir.join("bin")).unwrap();
+            if marker == "executable" {
+                std::fs::write(dir.join("bin/chrome"), b"").unwrap();
+                std::fs::write(dir.join("executable"), "bin/chrome").unwrap();
+            } else {
+                std::fs::write(dir.join(marker), b"").unwrap();
+            }
+            std::fs::write(dir.join(".last-use"), last_use.to_string()).unwrap();
+        };
+        seed("payloads", "old", "decent-render-runner", 1_000);
+        seed("payloads", "new", "decent-render-runner", 2_000);
+        seed("browsers", "b-old", "executable", 1_000);
+        seed("browsers", "b-new", "executable", 3_000);
+        // A torn entry without its marker is ignored.
+        std::fs::create_dir_all(root.path().join("payloads/torn")).unwrap();
+        let found = find_cached_runtime(root.path()).unwrap();
+        assert!(found.payload_dir.ends_with("payloads/new"));
+        assert!(found
+            .browser
+            .unwrap()
+            .ends_with("browsers/b-new/bin/chrome"));
     }
 }

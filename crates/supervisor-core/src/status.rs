@@ -101,6 +101,8 @@ pub struct SupervisorStatus {
     /// CHROME HEALTH (2026-12-09): why Chrome can't start on this machine,
     /// while it can't. `Some` = the node takes no jobs until a check passes.
     pub browser_unavailable: Option<String>,
+    /// CHROME HEALTH: one line about the last self-test, if any ran.
+    pub last_self_test: Option<String>,
 }
 
 impl Default for SupervisorStatus {
@@ -121,6 +123,7 @@ impl Default for SupervisorStatus {
             locally_paused: false,
             dashboard_paused: false,
             browser_unavailable: None,
+            last_self_test: None,
         }
     }
 }

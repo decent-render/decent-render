@@ -5,7 +5,7 @@ import {createReadStream} from 'node:fs';
 import {existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type {MinimalComposition, RendererApi} from './renderer-api.js';
+import type {ClosableBrowser, MinimalComposition, RendererApi} from './renderer-api.js';
 import {verifyRenderedOutput, verifyStillOutput} from './verify-output.js';
 import {assertPublicUploadTarget} from './upload-target.js';
 
@@ -94,6 +94,66 @@ export function purgeActiveWorkDir(): void {
   if (dir === null) return;
   activeWorkDir = null;
   rmSync(dir, {recursive: true, force: true});
+}
+
+/**
+ * CHROME HEALTH: Chrome could not be started for this attempt. Thrown only by
+ * {@link openAttemptBrowser}, i.e. BEFORE any customer code (bundle,
+ * composition, props) has run in a browser — so it is always the machine's
+ * fault, never the job's. The runner reports it as `kind: 'browser-launch'`.
+ */
+export class BrowserLaunchError extends Error {
+  constructor(cause: unknown) {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    super(`Chrome could not be started on this machine: ${detail}`);
+    this.name = 'BrowserLaunchError';
+  }
+}
+
+/**
+ * Start the Chrome one render attempt uses, through Remotion's own
+ * `openBrowser` with the render's exact settings. `null` when the runner app
+ * does not inject `openBrowser` (pre-0.3.0 behaviour).
+ */
+export async function openAttemptBrowser<TComposition extends MinimalComposition>(
+  renderer: RendererApi<TComposition>,
+  browserExecutable: string | null,
+): Promise<ClosableBrowser | null> {
+  if (!renderer.openBrowser) return null;
+  try {
+    return await renderer.openBrowser('chrome', {
+      browserExecutable,
+      chromeMode: 'chrome-for-testing',
+      chromiumOptions: {gl: 'angle'},
+    });
+  } catch (error) {
+    throw new BrowserLaunchError(error);
+  }
+}
+
+/** Close an attempt's Chrome; never throws (the render outcome wins). */
+export async function closeAttemptBrowser(browser: ClosableBrowser | null): Promise<void> {
+  if (!browser) return;
+  await browser.close({silent: true}).catch(() => {});
+}
+
+/**
+ * One attempt with its own fresh Chrome: opened before `body`, shared by
+ * every Remotion call in it (via `puppeteerInstance`), closed after. A fresh
+ * Chrome per attempt is load-bearing for the packet-25 retry: the hung GPU
+ * adapter dies with the Chrome that owns it.
+ */
+async function withAttemptBrowser<TComposition extends MinimalComposition, T>(
+  renderer: RendererApi<TComposition>,
+  browserExecutable: string | null,
+  body: (shared: {puppeteerInstance?: ClosableBrowser}) => Promise<T>,
+): Promise<T> {
+  const browser = await openAttemptBrowser(renderer, browserExecutable);
+  try {
+    return await body(browser ? {puppeteerInstance: browser} : {});
+  } finally {
+    await closeAttemptBrowser(browser);
+  }
 }
 
 type Options = {
@@ -339,22 +399,24 @@ export async function renderJob<TComposition extends MinimalComposition>(
         });
       };
       let doneComposition: TComposition | undefined;
-      const attemptStill = async (): Promise<void> => {
-        const composition = await renderer.selectComposition({serveUrl, id: compositionId, inputProps, ...renderOptions});
-        doneComposition = composition;
-        emitStillProgress(0);
-        await renderer.renderStill({
-          serveUrl,
-          composition,
-          inputProps,
-          frame: still.frame,
-          imageFormat: 'png',
-          // renderStill names the file `output` (renderMedia: outputLocation).
-          output: outputLocation,
-          ...renderOptions,
+      const attemptStill = (): Promise<void> =>
+        withAttemptBrowser(renderer, renderOptions.browserExecutable, async (shared) => {
+          const composition = await renderer.selectComposition({serveUrl, id: compositionId, inputProps, ...renderOptions, ...shared});
+          doneComposition = composition;
+          emitStillProgress(0);
+          await renderer.renderStill({
+            serveUrl,
+            composition,
+            inputProps,
+            frame: still.frame,
+            imageFormat: 'png',
+            // renderStill names the file `output` (renderMedia: outputLocation).
+            output: outputLocation,
+            ...renderOptions,
+            ...shared,
+          });
+          emitStillProgress(1);
         });
-        emitStillProgress(1);
-      };
       // Mirror of the video path's packet-25 retry: the WHOLE still render
       // (select + renderStill — both hang under the packet-22 GPU-adapter
       // contention) retried exactly ONCE on a delayRender timeout, never
@@ -428,26 +490,28 @@ export async function renderJob<TComposition extends MinimalComposition>(
         framesSoFar: Math.max(0, Math.min(Math.floor(progress * duration), duration)),
       });
     };
-    const attemptRender = async (attempt: 1 | 2): Promise<void> => {
-      composition = await renderer.selectComposition({serveUrl, id: compositionId, inputProps, ...renderOptions});
-      lastReported = 0; // the retry restarts the progress curve from 0
-      await renderer.renderMedia({
-        serveUrl,
-        composition,
-        inputProps,
-        codec: assign.codec === 'vp8' ? 'vp8' : 'h264',
-        colorSpace: 'bt709',
-        outputLocation,
-        concurrency: 1,
-        ...renderOptions,
-        onProgress: ({progress}) => {
-          if (progress - lastReported >= 0.05 || progress === 1) {
-            lastReported = progress;
-            emitProgress(progress);
-          }
-        },
+    const attemptRender = (_attempt: 1 | 2): Promise<void> =>
+      withAttemptBrowser(renderer, renderOptions.browserExecutable, async (shared) => {
+        composition = await renderer.selectComposition({serveUrl, id: compositionId, inputProps, ...renderOptions, ...shared});
+        lastReported = 0; // the retry restarts the progress curve from 0
+        await renderer.renderMedia({
+          serveUrl,
+          composition,
+          inputProps,
+          codec: assign.codec === 'vp8' ? 'vp8' : 'h264',
+          colorSpace: 'bt709',
+          outputLocation,
+          concurrency: 1,
+          ...renderOptions,
+          ...shared,
+          onProgress: ({progress}) => {
+            if (progress - lastReported >= 0.05 || progress === 1) {
+              lastReported = progress;
+              emitProgress(progress);
+            }
+          },
+        });
       });
-    };
     try {
       await attemptRender(1);
     } catch (error) {

@@ -2,7 +2,8 @@ import {ServerMessageSchema} from '@decent-render/protocol';
 import {existsSync, readFileSync} from 'node:fs';
 import path from 'node:path';
 import type {MinimalComposition, RendererApi} from './renderer-api.js';
-import {renderJob, purgeActiveWorkDir, jobCanceled, markJobCanceled} from './render-job.js';
+import {renderJob, purgeActiveWorkDir, jobCanceled, markJobCanceled, BrowserLaunchError} from './render-job.js';
+import {runSelfTest} from './self-test.js';
 
 /**
  * How often the runner proves it is alive when no progress is being reported.
@@ -32,11 +33,13 @@ function heartbeatIntervalMs(): number {
   return Number.isFinite(override) && override >= 50 ? override : DEFAULT_HEARTBEAT_INTERVAL_MS;
 }
 
-export {renderJob} from './render-job.js';
+export {renderJob, BrowserLaunchError} from './render-job.js';
+export {runSelfTest, selfTestBundleDir, SELF_TEST_COMPOSITION_ID} from './self-test.js';
+export type {SelfTestResult} from './self-test.js';
 export {verifyRenderedOutput, verifyStillOutput} from './verify-output.js';
 export {purgeActiveWorkDir, jobCanceled, markJobCanceled} from './render-job.js';
 export type {OutputProbe, StillProbe, VerifyOptions, VerifyStillOptions} from './verify-output.js';
-export type {MinimalComposition, RendererApi} from './renderer-api.js';
+export type {ClosableBrowser, MinimalComposition, OpenBrowserOptions, RendererApi} from './renderer-api.js';
 
 /**
  * Where the browser is, in preference order.
@@ -80,9 +83,9 @@ export function resolveBrowserExecutable(
  * the injected `@remotion/renderer` functions, emits protocol frames on
  * stdout, and exits. Each versioned runner app's entry point is just:
  *
- *   import {renderMedia, renderStill, selectComposition} from '@remotion/renderer';
+ *   import {openBrowser, renderMedia, renderStill, selectComposition} from '@remotion/renderer';
  *   import {runRunner} from '@decent-render/runner-core';
- *   await runRunner({renderMedia, renderStill, selectComposition});
+ *   await runRunner({openBrowser, renderMedia, renderStill, selectComposition});
  *
  * The renderer import MUST stay in the app entry file so that
  * `bun build --compile` resolves it against the app's own pinned version.
@@ -146,6 +149,22 @@ export async function runRunner<TComposition extends MinimalComposition>(rendere
   process.on('SIGTERM', () => exitFromSignal('SIGTERM', 143));
   process.on('SIGINT', () => exitFromSignal('SIGINT', 130));
 
+  // CHROME HEALTH (0.3.0): `DECENT_RUNNER_SELF_TEST=1` runs the self-test
+  // (one tiny frame through the real render path) instead of a job, emits
+  // ONE `selfTest` event and exits 0 (passed) or 1. stdin is not read. A
+  // runner predating this ignores the variable, waits for a jobAssign on a
+  // closed stdin and exits with an `error` event — the node reads "no
+  // selfTest event" as "this payload cannot self-test".
+  if (process.env.DECENT_RUNNER_SELF_TEST === '1') {
+    const result = await runSelfTest(renderer, {
+      payloadRoot: path.dirname(process.execPath),
+      browserExecutable: resolveBrowserExecutable(path.dirname(process.execPath)),
+      binariesDirectory: binariesDirectory(),
+    });
+    writeEvent({type: 'selfTest', ...result});
+    process.exit(result.ok ? 0 : 1);
+  }
+
   try {
     const frame = ServerMessageSchema.parse(JSON.parse((await readStdin()).trim()));
     if (frame.type !== 'jobAssign') throw new Error(`Expected jobAssign frame, got ${frame.type}`);
@@ -206,7 +225,14 @@ export async function runRunner<TComposition extends MinimalComposition>(rendere
     writeEvent({type: 'done', outputSizeInBytes: metrics.outputSizeInBytes, wallTimeMs: metrics.wallMs, metrics});
     process.exit(0);
   } catch (error) {
-    writeEvent({type: 'error', message: error instanceof Error ? error.message : String(error)});
+    // CHROME HEALTH: a Chrome that could not start is the machine's fault
+    // (no customer code ran yet) — say so, so the node hands the job back
+    // instead of failing it.
+    writeEvent({
+      type: 'error',
+      message: error instanceof Error ? error.message : String(error),
+      ...(error instanceof BrowserLaunchError ? {kind: 'browser-launch'} : {}),
+    });
     process.exit(1);
   }
 }
