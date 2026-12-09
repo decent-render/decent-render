@@ -861,6 +861,89 @@ echo '{"type":"error","message":"boom"}'
     let _ = std::fs::remove_dir_all(fail_dir);
 }
 
+/// CHROME HEALTH rule 1: a runner whose Chrome did not start hands the job
+/// back (`jobRejected`, never `jobFailed`) and blocks the node; any other
+/// runner error stays a `jobFailed` and blocks nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_chrome_launch_failure_hands_the_job_back_and_blocks_the_node() {
+    let _serial = crate::tests_support::PROCESS_TREE_TESTS.lock().await;
+    crate::browser_health::clear();
+    let pid = std::process::id();
+
+    let sha = format!("test-no-chrome-{pid}");
+    let dir = seed_fake_payload(
+        &sha,
+        r#"#!/bin/sh
+echo '{"type":"error","message":"Failed to launch the browser process! Error: Closed with 0 signal: null"}'
+"#,
+    );
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_c, cancel) = tokio::sync::oneshot::channel::<()>();
+    crate::runner::run_job(
+        serde_json::from_str::<crate::protocol::JobAssignMessage>(&job_assign_json(
+            &format!("job-no-chrome-{pid}"),
+            &sha,
+        ))
+        .unwrap(),
+        cancel,
+        tx,
+        std::time::Duration::from_secs(30),
+        1024 * 1024 * 1024,
+    )
+    .await;
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .expect("a terminal frame within 5s")
+        .expect("channel open");
+    match frame {
+        crate::protocol::WorkerMessage::JobRejected(r) => {
+            assert_eq!(r.job_id, format!("job-no-chrome-{pid}"));
+            assert_eq!(r.reason, crate::protocol::RejectReason::NotAccepting);
+        }
+        other => panic!("expected jobRejected, got {other:?}"),
+    }
+    assert!(crate::browser_health::is_blocked());
+    assert!(crate::browser_health::blocked_reason()
+        .is_some_and(|r| r.starts_with("Failed to launch the browser process!")));
+    crate::browser_health::clear();
+
+    // Any other runner error is the job's own failure.
+    let other_sha = format!("test-other-error-{pid}");
+    let other_dir = seed_fake_payload(
+        &other_sha,
+        r#"#!/bin/sh
+echo '{"type":"error","message":"delayRender() timed out"}'
+"#,
+    );
+    let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
+    let (_c2, cancel2) = tokio::sync::oneshot::channel::<()>();
+    crate::runner::run_job(
+        serde_json::from_str::<crate::protocol::JobAssignMessage>(&job_assign_json(
+            &format!("job-other-error-{pid}"),
+            &other_sha,
+        ))
+        .unwrap(),
+        cancel2,
+        tx2,
+        std::time::Duration::from_secs(30),
+        1024 * 1024 * 1024,
+    )
+    .await;
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), rx2.recv())
+        .await
+        .expect("a terminal frame within 5s")
+        .expect("channel open");
+    assert!(
+        matches!(frame, crate::protocol::WorkerMessage::JobFailed(_)),
+        "expected jobFailed, got {frame:?}"
+    );
+    assert!(!crate::browser_health::is_blocked());
+
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(other_dir);
+}
+
 /// Workdirs (see `WorkDir::new`) still on disk for the given job id.
 #[cfg(unix)]
 fn job_workdirs(job_id: &str) -> Vec<std::path::PathBuf> {
@@ -1968,6 +2051,66 @@ async fn a_dashboard_pause_refuses_jobs_and_is_remembered() {
     assert_eq!(rejection["reason"], "not-accepting");
     assert!(obs.dashboard_paused());
     assert!(!obs.is_available());
+}
+
+/// CHROME HEALTH (2026-12-09): while Chrome can't start, the node refuses
+/// assignments (dispatch requeues them, attempt refunded) and its heartbeats
+/// say `available: false`, so dispatch stops choosing it.
+#[tokio::test]
+async fn a_node_whose_chrome_cannot_start_refuses_jobs_and_says_unavailable() {
+    crate::browser_health::mark_blocked(
+        "Failed to launch the browser process!",
+        std::time::Instant::now(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = fast_config(port);
+    let register = test_register();
+    let obs = Observability::default();
+    obs.set_allow_real_jobs(true);
+    let obs_client = obs.clone();
+
+    let client =
+        tokio::spawn(async move { run(&config, &register, &obs_client, never_shutdown()).await });
+
+    let (mut ws, _uri) = accept_ws(&listener).await;
+    let _register = next_text(&mut ws).await;
+    ws.send(Message::Text(
+			r#"{"type":"jobAssign","tenant":"driffs","jobId":"job-no-chrome","attempt":2,"kind":"gpu","durationFrames":10,"fps":30,"codec":"h264","bundleSha256":"s","bundleGetUrl":"u","payloadSha256":"p","payloadGetUrl":"u","inputPropsGetUrl":"u","assetGetUrls":[],"outputPutUrl":"u","outputKey":"k","purgeAfter":true}"#.into(),
+		))
+		.await
+		.unwrap();
+
+    let mut rejection = None;
+    let mut accepted = false;
+    let mut heartbeats = Vec::new();
+    while let Some(Ok(frame)) = ws.next().await {
+        if let Message::Text(t) = frame {
+            let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+            match v["type"].as_str() {
+                Some("jobRejected") => rejection = Some(v),
+                Some("jobAccepted") => accepted = true,
+                Some("heartbeat") => heartbeats.push(v),
+                _ => {}
+            }
+        }
+    }
+    client.await.unwrap().expect("clean exit");
+    crate::browser_health::clear();
+
+    assert!(
+        !accepted,
+        "a node whose Chrome cannot start must not accept"
+    );
+    let rejection = rejection.expect("a jobRejected frame");
+    assert_eq!(rejection["jobId"], "job-no-chrome");
+    assert_eq!(rejection["attempt"], 2);
+    assert_eq!(rejection["reason"], "not-accepting");
+    assert!(!heartbeats.is_empty());
+    assert!(
+        heartbeats.iter().all(|h| h["available"] == false),
+        "{heartbeats:?}"
+    );
 }
 
 /// The local switch (TUI `p`, `decent available off`) travels on every

@@ -231,6 +231,29 @@ pub(crate) fn set_locally_paused(config_dir: &std::path::Path, paused: bool) -> 
     Ok(())
 }
 
+/// `availability_line`, plus CHROME HEALTH: when both switches are on but
+/// Chrome can't start, say so (the switches still win: they are the
+/// operator's own choice and the first thing to undo).
+pub(crate) fn availability_text(
+    locally_paused: bool,
+    dashboard_paused: bool,
+    browser_unavailable: Option<&str>,
+) -> String {
+    match browser_unavailable {
+        Some(reason) if !locally_paused && !dashboard_paused => {
+            if reason == supervisor_core::browser_health::CHECKING_REASON {
+                "checking that Chrome starts (a few seconds)".to_string()
+            } else {
+                format!(
+                    "no — {} (last check: {reason})",
+                    supervisor_core::browser_health::BLOCKED_SENTENCE
+                )
+            }
+        }
+        _ => availability_line(locally_paused, dashboard_paused).to_string(),
+    }
+}
+
 /// One plain sentence for `decent status` and the TUI.
 pub(crate) fn availability_line(locally_paused: bool, dashboard_paused: bool) -> &'static str {
     match (locally_paused, dashboard_paused) {
@@ -292,6 +315,9 @@ struct DaemonSnapshot {
     available_keep_awake: Option<KeepAwakeState>,
     locally_paused: bool,
     dashboard_paused: bool,
+    /// CHROME HEALTH: why Chrome can't start, while it can't. `None` for a
+    /// healthy node or a daemon predating the line.
+    browser_unavailable: Option<String>,
     jobs_completed: u64,
     jobs_failed: u64,
     jobs_canceled: u64,
@@ -354,6 +380,9 @@ fn read_daemon_snapshot_from(path: &std::path::Path) -> Option<DaemonSnapshot> {
         available_keep_awake: KeepAwakeState::from_token(val("available_keep_awake")),
         locally_paused: val("locally_paused") == "true",
         dashboard_paused: val("dashboard_paused") == "true",
+        browser_unavailable: Some(val("browser_unavailable"))
+            .filter(|v| !v.is_empty())
+            .map(str::to_string),
         jobs_completed: val("jobs_completed").parse().unwrap_or(0),
         jobs_failed: val("jobs_failed").parse().unwrap_or(0),
         jobs_canceled: val("jobs_canceled").parse().unwrap_or(0),
@@ -1285,6 +1314,14 @@ async fn main() -> anyhow::Result<()> {
                             );
                             line("locally_paused", &s.locally_paused.to_string());
                             line("dashboard_paused", &s.dashboard_paused.to_string());
+                            // One line: the reason is a single trimmed line.
+                            line(
+                                "browser_unavailable",
+                                &s.browser_unavailable
+                                    .as_deref()
+                                    .unwrap_or("")
+                                    .replace('\n', " "),
+                            );
                             line("jobs_completed", &s.jobs_completed.to_string());
                             line("jobs_failed", &s.jobs_failed.to_string());
                             line("jobs_canceled", &s.jobs_canceled.to_string());
@@ -1610,7 +1647,11 @@ async fn main() -> anyhow::Result<()> {
                     }
                     println!(
                         "available   : {}",
-                        availability_line(s.locally_paused, s.dashboard_paused)
+                        availability_text(
+                            s.locally_paused,
+                            s.dashboard_paused,
+                            s.browser_unavailable.as_deref()
+                        )
                     );
                     println!(
                         "sleep       : {}",
@@ -1761,7 +1802,11 @@ async fn main() -> anyhow::Result<()> {
             let dashboard_paused = snap.as_ref().is_some_and(|s| s.dashboard_paused);
             println!(
                 "available   : {}",
-                availability_line(is_locally_paused(&dir), dashboard_paused)
+                availability_text(
+                    is_locally_paused(&dir),
+                    dashboard_paused,
+                    snap.as_ref().and_then(|s| s.browser_unavailable.as_deref())
+                )
             );
             if snap.is_none() {
                 println!("(the node is not running; the switch applies when it starts)");
@@ -2384,6 +2429,32 @@ fn status_file_check() -> Check {
     }
 }
 
+/// CHROME HEALTH (2026-12-09): FAIL while the running node reports that
+/// Chrome can't start (it takes no jobs then). OK otherwise, including when
+/// the daemon is not running (the status check covers that).
+fn chrome_check(snap: Option<&DaemonSnapshot>) -> Check {
+    match snap.and_then(|s| s.browser_unavailable.as_deref()) {
+        Some(reason) if reason == supervisor_core::browser_health::CHECKING_REASON => Check {
+            name: "chrome",
+            level: Level::Ok,
+            detail: "checking that Chrome starts (a few seconds)".into(),
+        },
+        Some(reason) => Check {
+            name: "chrome",
+            level: Level::Fail,
+            detail: format!(
+                "{} Last check: {reason}",
+                supervisor_core::browser_health::BLOCKED_SENTENCE
+            ),
+        },
+        None => Check {
+            name: "chrome",
+            level: Level::Ok,
+            detail: "no Chrome problem reported".into(),
+        },
+    }
+}
+
 /// The dispatch health endpoint derived from Start's default dispatch URL:
 /// ws→https, wss→https, path `/health`.
 fn dispatch_health_url() -> String {
@@ -2529,6 +2600,7 @@ async fn run_doctor() -> i32 {
         token_check(),
         daemon_check(),
         status_file_check(),
+        chrome_check(read_daemon_snapshot().filter(|s| s.is_fresh()).as_ref()),
         log_check(),
         dispatch_check().await,
         disk_check(),
@@ -3263,6 +3335,7 @@ mod helper_unit_tests {
             available_keep_awake: None,
             locally_paused: false,
             dashboard_paused: false,
+            browser_unavailable: None,
             jobs_completed: 0,
             jobs_failed: 0,
             jobs_canceled: 0,
@@ -3315,6 +3388,76 @@ mod daemon_status_tests {
         assert!(availability_line(false, false).starts_with("yes"));
         assert!(availability_line(true, false).contains("decent available on"));
         assert!(availability_line(false, true).contains("dashboard"));
+    }
+
+    #[test]
+    fn availability_text_names_chrome_but_switches_win() {
+        let checking = supervisor_core::browser_health::CHECKING_REASON;
+        assert!(availability_text(false, false, None).starts_with("yes"));
+        assert!(availability_text(false, false, Some(checking)).contains("checking"));
+        let blocked =
+            availability_text(false, false, Some("Failed to launch the browser process!"));
+        assert!(blocked.starts_with("no"), "{blocked}");
+        assert!(blocked.contains("Chrome can't start"), "{blocked}");
+        assert!(blocked.contains("Logging in"), "{blocked}");
+        // A switch the operator turned off is the first thing to undo.
+        assert!(availability_text(true, false, Some("x")).contains("decent available on"));
+    }
+
+    #[test]
+    fn doctor_fails_while_chrome_cannot_start() {
+        let base = DaemonSnapshot {
+            connection: "Registered".into(),
+            current_job: None,
+            keep_awake: None,
+            available_keep_awake: None,
+            locally_paused: false,
+            dashboard_paused: false,
+            browser_unavailable: None,
+            jobs_completed: 0,
+            jobs_failed: 0,
+            jobs_canceled: 0,
+            auto_upgrade_enabled: false,
+            update_available: None,
+            supervisor_version: None,
+            updated_at_ms: 0,
+        };
+        assert_eq!(chrome_check(None).level, Level::Ok);
+        assert_eq!(chrome_check(Some(&base)).level, Level::Ok);
+        let blocked = DaemonSnapshot {
+            browser_unavailable: Some("Chrome exited without opening a page".into()),
+            ..base
+        };
+        let check = chrome_check(Some(&blocked));
+        assert_eq!(check.level, Level::Fail);
+        assert!(
+            check.detail.contains("Chrome can't start"),
+            "{}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn snapshot_round_trips_the_chrome_reason() {
+        let dir = std::env::temp_dir().join(format!("decent-snap-chrome-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("daemon-status");
+        std::fs::write(
+            &path,
+            "connection=Registered\nbrowser_unavailable=Chrome exited without opening a page\nupdated_at_ms=1\n",
+        )
+        .unwrap();
+        let snap = read_daemon_snapshot_from(&path).unwrap();
+        assert_eq!(
+            snap.browser_unavailable.as_deref(),
+            Some("Chrome exited without opening a page")
+        );
+        std::fs::write(&path, "connection=Registered\nupdated_at_ms=1\n").unwrap();
+        assert!(read_daemon_snapshot_from(&path)
+            .unwrap()
+            .browser_unavailable
+            .is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

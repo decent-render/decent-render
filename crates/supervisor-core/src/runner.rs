@@ -11,7 +11,7 @@ use tokio::sync::oneshot;
 
 use crate::protocol::{
     JobAssignMessage, JobCompleteMessage, JobFailedMessage, JobMetrics, JobProgressMessage,
-    WorkerMessage,
+    JobRejectedMessage, RejectReason, WorkerMessage,
 };
 use crate::purge::WorkDir;
 
@@ -370,7 +370,7 @@ pub async fn ensure_browser(assign: &JobAssignMessage) -> anyhow::Result<Option<
 /// publisher knows exactly what it downloaded and the supervisor should not be
 /// guessing per-platform nested layouts (`.../mac-arm64/chrome-mac-arm64/Google
 /// Chrome for Testing.app/Contents/MacOS/...`) that differ per OS.
-fn browser_executable_in(dir: &Path) -> anyhow::Result<PathBuf> {
+pub(crate) fn browser_executable_in(dir: &Path) -> anyhow::Result<PathBuf> {
     let manifest = dir.join("executable");
     let contents = std::fs::read_to_string(&manifest)
         .with_context(|| format!("read browser manifest {}", manifest.display()))?;
@@ -773,6 +773,23 @@ pub async fn run_job(
             JobOutcome::Complete
         }
         Err(err) => {
+            let reason = format!("{err:#}");
+            if crate::browser_health::is_browser_launch_failure(&reason) {
+                // CHROME HEALTH rule 1: Chrome did not start on THIS Mac.
+                // That is the machine's fault, not the customer's: hand the
+                // job back (dispatch requeues it, attempt refunded) and block
+                // the node until Chrome starts again. Nothing was uploaded:
+                // the browser launches before any frame is rendered.
+                tracing::warn!(job_id = %job_id, "Chrome did not start; handing the job back");
+                crate::browser_health::mark_blocked(&reason, std::time::Instant::now());
+                let _ = tx.send(WorkerMessage::JobRejected(JobRejectedMessage {
+                    tenant,
+                    job_id,
+                    attempt,
+                    reason: RejectReason::NotAccepting,
+                }));
+                return JobOutcome::Failed;
+            }
             let _ = tx.send(WorkerMessage::JobFailed(JobFailedMessage {
                 tenant,
                 job_id,
@@ -800,6 +817,9 @@ async fn run_job_inner(
         ));
     }
     let browser = ensure_browser(&assign).await?;
+    if let Some(executable) = &browser {
+        crate::browser_health::remember_executable(executable);
+    }
     // Sleep assertion (packet 18): held for EXACTLY this job's lifetime —
     // acquired once the job is committed (in run_job, above) and released
     // there via release_blocking after this body returns: success, failure,
