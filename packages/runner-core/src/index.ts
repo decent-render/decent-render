@@ -156,11 +156,20 @@ export async function runRunner<TComposition extends MinimalComposition>(rendere
   // closed stdin and exits with an `error` event — the node reads "no
   // selfTest event" as "this payload cannot self-test".
   if (process.env.DECENT_RUNNER_SELF_TEST === '1') {
+    // runSelfTest reports its own failures; anything it throws anyway (a
+    // temp dir that cannot be made) is still a `render` failure, never a
+    // silent exit the node could mistake for an old runner.
+    const started = Date.now();
     const result = await runSelfTest(renderer, {
       payloadRoot: path.dirname(process.execPath),
       browserExecutable: resolveBrowserExecutable(path.dirname(process.execPath)),
       binariesDirectory: binariesDirectory(),
-    });
+    }).catch((error: unknown) => ({
+      ok: false as const,
+      kind: 'render' as const,
+      message: (error instanceof Error ? error.message : String(error)) || 'self-test failed',
+      wallMs: Date.now() - started,
+    }));
     writeEvent({type: 'selfTest', ...result});
     process.exit(result.ok ? 0 : 1);
   }

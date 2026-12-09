@@ -950,6 +950,9 @@ async fn the_self_test_runs_the_payload_runner_and_reads_its_report() {
     use crate::runner::{run_self_test, SelfTestFailureKind, SelfTestOutcome};
     let _serial = crate::tests_support::PROCESS_TREE_TESTS.lock().await;
     let pid = std::process::id();
+    let browser_dir = tempfile::tempdir().unwrap();
+    let fake_browser = browser_dir.path().join("chrome");
+    std::fs::write(&fake_browser, "#!/bin/sh\nexit 0\n").unwrap();
 
     let passed = seed_fake_payload(
         &format!("test-selftest-pass-{pid}"),
@@ -960,7 +963,7 @@ echo '{"type":"selfTest","ok":true,"wallMs":1180,"webgpu":true}'
 "#,
     );
     assert_eq!(
-        run_self_test(&passed, None).await,
+        run_self_test(&passed, Some(&fake_browser)).await,
         SelfTestOutcome::Passed {
             wall_ms: 1180,
             webgpu: Some(true)
@@ -976,7 +979,7 @@ exit 1
 "#,
     );
     assert_eq!(
-        run_self_test(&failed, None).await,
+        run_self_test(&failed, Some(&fake_browser)).await,
         SelfTestOutcome::Failed {
             kind: SelfTestFailureKind::BrowserLaunch,
             message: "Chrome could not be started on this machine".into()
@@ -991,7 +994,7 @@ exit 1
 "#,
     );
     assert!(matches!(
-        run_self_test(&old, None).await,
+        run_self_test(&old, Some(&fake_browser)).await,
         SelfTestOutcome::Unsupported(_)
     ));
 
@@ -1003,17 +1006,43 @@ exit 1
 "#,
     );
     assert!(matches!(
-        run_self_test(&missing, None).await,
+        run_self_test(&missing, Some(&fake_browser)).await,
         SelfTestOutcome::Unsupported(_)
+    ));
+
+    // A runner that crashes without a word: FAILED (must not unblock).
+    let crashed = seed_fake_payload(
+        &format!("test-selftest-crash-{pid}"),
+        "#!/bin/sh\nexit 139\n",
+    );
+    assert!(matches!(
+        run_self_test(&crashed, Some(&fake_browser)).await,
+        SelfTestOutcome::Failed { .. }
+    ));
+    // No browser cached: never run (Remotion would download Chrome).
+    assert!(matches!(
+        run_self_test(&passed, None).await,
+        SelfTestOutcome::Unsupported(_)
+    ));
+    // TMPDIR points into the purged workdir.
+    let tmp_probe = seed_fake_payload(
+        &format!("test-selftest-tmp-{pid}"),
+        r#"#!/bin/sh
+case "$TMPDIR" in *self-test*) echo '{"type":"selfTest","ok":true,"wallMs":1,"webgpu":null}';; *) echo '{"type":"selfTest","ok":false,"kind":"render","message":"TMPDIR not in workdir","wallMs":1}';; esac
+"#,
+    );
+    assert!(matches!(
+        run_self_test(&tmp_probe, Some(&fake_browser)).await,
+        SelfTestOutcome::Passed { .. }
     ));
 
     let nothing = test_worker_root().join(format!("payloads/test-selftest-none-{pid}"));
     assert!(matches!(
-        run_self_test(&nothing, None).await,
+        run_self_test(&nothing, Some(&fake_browser)).await,
         SelfTestOutcome::Unsupported(_)
     ));
 
-    for dir in [passed, failed, old, missing] {
+    for dir in [passed, failed, old, missing, crashed, tmp_probe] {
         let _ = std::fs::remove_dir_all(dir);
     }
 }

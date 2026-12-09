@@ -189,7 +189,7 @@ describe('runSelfTest', () => {
 
 	it('reports a Chrome that cannot start as browser-launch', async () => {
 		const {api} = fakeRemotion({launchFails: true});
-		const result = await runSelfTest(api as never, {payloadRoot: payloadWithSelfTest(), browserExecutable: null, binariesDirectory: null});
+		const result = await runSelfTest(api as never, {payloadRoot: payloadWithSelfTest(), browserExecutable: '/x/chrome', binariesDirectory: null});
 		expect(result).toMatchObject({ok: false, kind: 'browser-launch'});
 	});
 
@@ -198,7 +198,7 @@ describe('runSelfTest', () => {
 		api.renderStill = async () => {
 			throw new Error('boom');
 		};
-		const result = await runSelfTest(api as never, {payloadRoot: payloadWithSelfTest(), browserExecutable: null, binariesDirectory: null});
+		const result = await runSelfTest(api as never, {payloadRoot: payloadWithSelfTest(), browserExecutable: '/x/chrome', binariesDirectory: null});
 		expect(result).toMatchObject({ok: false, kind: 'render', message: 'boom'});
 	});
 
@@ -208,9 +208,16 @@ describe('runSelfTest', () => {
 		expect(result).toMatchObject({ok: false, kind: 'missing'});
 	});
 
+	it('never downloads a browser: no browser resolved is missing, and Chrome is not started', async () => {
+		const {api, log} = fakeRemotion();
+		const result = await runSelfTest(api as never, {payloadRoot: payloadWithSelfTest(), browserExecutable: null, binariesDirectory: null});
+		expect(result).toMatchObject({ok: false, kind: 'missing', message: 'no browser is available to the self-test'});
+		expect(log).toEqual([]);
+	});
+
 	it('every result is a valid selfTest event', async () => {
 		const {api} = fakeRemotion();
-		const ok = await runSelfTest(api as never, {payloadRoot: payloadWithSelfTest(), browserExecutable: null, binariesDirectory: null});
+		const ok = await runSelfTest(api as never, {payloadRoot: payloadWithSelfTest(), browserExecutable: '/x/chrome', binariesDirectory: null});
 		runnerEventSchema.parse({type: 'selfTest', ...ok});
 		const missing = await runSelfTest(api as never, {payloadRoot: mkdtempSync(path.join(tmpdir(), 'p-')), browserExecutable: null, binariesDirectory: null});
 		runnerEventSchema.parse({type: 'selfTest', ...missing});

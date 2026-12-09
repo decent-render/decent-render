@@ -98,9 +98,11 @@ export function purgeActiveWorkDir(): void {
 
 /**
  * CHROME HEALTH: Chrome could not be started for this attempt. Thrown only by
- * {@link openAttemptBrowser}, i.e. BEFORE any customer code (bundle,
- * composition, props) has run in a browser — so it is always the machine's
- * fault, never the job's. The runner reports it as `kind: 'browser-launch'`.
+ * {@link openAttemptBrowser}, before this attempt's customer code (bundle,
+ * composition, props) runs in a browser — so it is the machine's fault, not
+ * the job's. (On the packet-25 retry, attempt 1 already ran the composition;
+ * a Chrome that then cannot start is still the machine's.) The runner
+ * reports it as `kind: 'browser-launch'`.
  */
 export class BrowserLaunchError extends Error {
   constructor(cause: unknown) {

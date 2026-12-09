@@ -298,6 +298,14 @@
 				"wallMs": -1,
 				"webgpu": false
 			}
+		},
+		{
+			"name": "error with kind null",
+			"wire": {
+				"type": "error",
+				"message": "x",
+				"kind": null
+			}
 		}
 	]
 }

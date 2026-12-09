@@ -190,7 +190,7 @@ enum RunnerEvent {
         /// CHROME HEALTH (runner-core 0.3.0): `browser-launch` = Chrome
         /// could not be started, before any customer code ran. Absent for
         /// the job's own failures and on older runners.
-        #[serde(default)]
+        #[serde(default, deserialize_with = "present_error_kind")]
         kind: Option<RunnerErrorKind>,
     },
     /// CHROME HEALTH (runner-core 0.3.0): the single event of a runner
@@ -261,6 +261,14 @@ impl<'de> Deserialize<'de> for FalseLiteral {
             Ok(FalseLiteral)
         }
     }
+}
+
+/// An OPTIONAL field that, when present, must be a real kind: `null` is
+/// refused, exactly like the zod schema (`kind` absent => None via default).
+fn present_error_kind<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<RunnerErrorKind>, D::Error> {
+    RunnerErrorKind::deserialize(d).map(Some)
 }
 
 /// A REQUIRED field whose value may be null (plain `Option` would make it
@@ -1542,6 +1550,14 @@ async fn run_self_test_inner(
             runner.display()
         )));
     }
+    // No browser cached: the runner would make Remotion download ~1 GB of
+    // Chrome. A self-test never downloads; it cannot run here yet (the next
+    // job fetches the browser).
+    if browser.is_none() {
+        return Ok(SelfTestOutcome::Unsupported(
+            "no browser on this Mac yet".to_string(),
+        ));
+    }
     let workdir = WorkDir::new("self-test").context("create self-test workdir")?;
     #[cfg(unix)]
     let browser_pidfile = browser
@@ -1556,6 +1572,9 @@ async fn run_self_test_inner(
             .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
     );
     command.env("DECENT_RUNNER_SELF_TEST", "1");
+    // Everything the self-test writes (its PNG dir, Chrome's temp profile)
+    // lands in the workdir, which is purged on every exit path.
+    command.env("TMPDIR", workdir.path());
     #[cfg(unix)]
     if browser.is_some() {
         command.env(
@@ -1589,12 +1608,15 @@ async fn run_self_test_inner(
     // jobAssign from the closed stdin, reports an error and exits: the
     // stream then ends without a selfTest event ("unsupported").
     let read = async {
+        let mut saw_error = false;
         while let Ok(Some(line)) = lines.next_line().await {
-            if let Ok(RunnerEvent::SelfTest(event)) = serde_json::from_str::<RunnerEvent>(&line) {
-                return Some(event);
+            match serde_json::from_str::<RunnerEvent>(&line) {
+                Ok(RunnerEvent::SelfTest(event)) => return Ok(event),
+                Ok(RunnerEvent::Error { .. }) => saw_error = true,
+                _ => {}
             }
         }
-        None
+        Err(saw_error)
     };
     let event = tokio::time::timeout(SELF_TEST_TIMEOUT, read).await;
     // Always the full cleanup a job gets: runner group, then the recorded
@@ -1609,18 +1631,27 @@ async fn run_self_test_inner(
                 SELF_TEST_TIMEOUT.as_secs()
             ),
         },
-        Ok(None) => SelfTestOutcome::Unsupported(
+        // An older runner ignores the self-test variable, reads a jobAssign
+        // from the closed stdin and reports that as an `error`: it cannot
+        // self-test, which says nothing about the machine.
+        Ok(Err(true)) => SelfTestOutcome::Unsupported(
             "this runner package cannot self-test (runner-core before 0.3.0)".to_string(),
         ),
-        Ok(Some(SelfTestEvent::Passed {
+        // A runner that exits without a word crashed: that IS a failure (it
+        // must not unblock the node).
+        Ok(Err(false)) => SelfTestOutcome::Failed {
+            kind: SelfTestFailureKind::Render,
+            message: "the runner exited without a self-test result".to_string(),
+        },
+        Ok(Ok(SelfTestEvent::Passed {
             wall_ms, webgpu, ..
         })) => SelfTestOutcome::Passed { wall_ms, webgpu },
-        Ok(Some(SelfTestEvent::Failed {
+        Ok(Ok(SelfTestEvent::Failed {
             kind: SelfTestFailureKind::Missing,
             message,
             ..
         })) => SelfTestOutcome::Unsupported(message),
-        Ok(Some(SelfTestEvent::Failed { kind, message, .. })) => {
+        Ok(Ok(SelfTestEvent::Failed { kind, message, .. })) => {
             SelfTestOutcome::Failed { kind, message }
         }
     })
@@ -1629,6 +1660,25 @@ async fn run_self_test_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Manual, against a REAL payload and Chrome:
+    /// `DECENT_TEST_PAYLOAD=<unpacked payload dir> DECENT_TEST_CHROME=<Chrome
+    /// for Testing executable> cargo test -p supervisor-core real_self_test
+    /// -- --ignored --nocapture`. Proves the node's spawn (env allowlist,
+    /// browser wrapper, TMPDIR in the workdir, cleanup) with real Remotion.
+    #[tokio::test]
+    #[ignore = "needs a real payload and Chrome; run by hand"]
+    async fn real_self_test_passes() {
+        let payload = std::env::var("DECENT_TEST_PAYLOAD").expect("DECENT_TEST_PAYLOAD");
+        let chrome = std::env::var("DECENT_TEST_CHROME").expect("DECENT_TEST_CHROME");
+        let started = std::time::Instant::now();
+        let outcome = run_self_test(Path::new(&payload), Some(Path::new(&chrome))).await;
+        println!("real self-test: {outcome:?} in {:?}", started.elapsed());
+        assert!(
+            matches!(outcome, SelfTestOutcome::Passed { .. }),
+            "{outcome:?}"
+        );
+    }
 
     // ── F2 (verify F-3): the progress forwarding hop is pinned ──────────
 

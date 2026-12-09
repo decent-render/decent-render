@@ -28,8 +28,9 @@ import {verifyStillOutput} from './verify-output.js';
  * the prop `webgpu`, so the report also says whether the GPU path works —
  * informational, never a failure (not every job needs WebGPU).
  *
- * Nothing is downloaded and nothing leaves the machine; the PNG is written
- * to a private temp dir and deleted.
+ * Nothing is downloaded (no browser resolved = `missing`, never a Chrome
+ * download) and nothing leaves the machine; the PNG is written to a private
+ * temp dir and deleted.
  */
 
 export const SELF_TEST_COMPOSITION_ID = 'DecentSelfTest';
@@ -59,6 +60,12 @@ export async function runSelfTest<TComposition extends MinimalComposition & {pro
   }
   if (!renderer.openBrowser) {
     return {ok: false, kind: 'missing', message: 'this runner app does not inject openBrowser', wallMs: elapsed()};
+  }
+  // No browser resolved: Remotion would download ~1 GB of Chrome into the
+  // temp dir. A self-test must never download anything, so it says it
+  // cannot run instead (the node then does not block on it).
+  if (!options.browserExecutable) {
+    return {ok: false, kind: 'missing', message: 'no browser is available to the self-test', wallMs: elapsed()};
   }
   const workDir = mkdtempSync(path.join(os.tmpdir(), 'decent-self-test-'));
   let browser = null;
