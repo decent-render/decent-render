@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0 — unreleased
+## 0.3.0 — 2026-12-09
 
 - **Chrome is started through Remotion, once per attempt.** Runner apps can
   now inject Remotion's `openBrowser` next to the render functions

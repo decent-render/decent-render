@@ -4,7 +4,7 @@ Notable changes to `@decent-render/protocol`. The package is versioned
 independently of the wire `PROTOCOL_VERSION` (which stays **2**); the wire format
 itself is governed by `fixtures/v2.json` (the shared Rust⇄TS contract).
 
-## [Unreleased]
+## [0.2.2] — 2026-12-09
 
 - **Why a node takes no jobs, and crash restarts (2026-12-09)** — two
   OPTIONAL fields, no `PROTOCOL_VERSION` change: `heartbeat.notReadyReason`
