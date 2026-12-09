@@ -150,7 +150,8 @@ export type RenderMediaOnFarmResult = {
   outputUrl: string | null;
   /**
    * True when the node wrote the file to the caller's `output` destination
-   * (and dispatch confirmed it via `checkUrl`); outputUrl is then null.
+   * (its upload was accepted; dispatch reads the size via `checkUrl`);
+   * outputUrl is then null.
    * False on a farm-hosted output, and on dispatches predating the field.
    */
   outputDelivered: boolean;
