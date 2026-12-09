@@ -191,6 +191,9 @@ async function runOnce(concurrency: number): Promise<Sample> {
 		env: {
 			...process.env,
 			DECENT_BENCH_CONCURRENCY: String(concurrency),
+			// The bench uploads to its own http server on 127.0.0.1; runner-core
+			// 0.2.1 refuses that unless the local switch is on.
+			DECENT_RENDER_ALLOW_LOCAL_UPLOAD: '1',
 			...(browserExecutable ? {DECENT_BROWSER_EXECUTABLE: browserExecutable} : {}),
 		},
 	});
