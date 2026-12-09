@@ -18,7 +18,7 @@
 //! be read.
 
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 /// True when THIS user has no desktop session on this Mac, so Chrome cannot
 /// start (macOS only; false elsewhere and when launchd cannot be asked).
@@ -74,7 +74,7 @@ pub fn boot_time() -> Option<SystemTime> {
         if rc != 0 || tv.tv_sec <= 0 {
             return None;
         }
-        Some(SystemTime::UNIX_EPOCH + Duration::from_secs(tv.tv_sec as u64))
+        Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(tv.tv_sec as u64))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -140,6 +140,7 @@ pub fn restarted_after_crash_at() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn utc_minute_formats_known_instants() {
