@@ -98,6 +98,11 @@ pub struct SupervisorStatus {
     pub locally_paused: bool,
     /// Paused from the dashboard (dispatch's `ping.available: false`).
     pub dashboard_paused: bool,
+    /// CHROME HEALTH (2026-12-09): why Chrome can't start on this machine,
+    /// while it can't. `Some` = the node takes no jobs until a check passes.
+    pub browser_unavailable: Option<String>,
+    /// CHROME HEALTH: one line about the last self-test, if any ran.
+    pub last_self_test: Option<String>,
 }
 
 impl Default for SupervisorStatus {
@@ -117,6 +122,8 @@ impl Default for SupervisorStatus {
             update_available: None,
             locally_paused: false,
             dashboard_paused: false,
+            browser_unavailable: None,
+            last_self_test: None,
         }
     }
 }
@@ -286,10 +293,11 @@ impl Observability {
         self.update_status(|s| s.dashboard_paused = value);
     }
 
-    /// Available for jobs: neither switch is off. The node takes jobs and
-    /// keeps the Mac awake only while this holds.
+    /// Available for jobs: neither switch is off and Chrome can start
+    /// (CHROME HEALTH). The node takes jobs and keeps the Mac awake only
+    /// while this holds.
     pub fn is_available(&self) -> bool {
-        !self.locally_paused() && !self.dashboard_paused()
+        !self.locally_paused() && !self.dashboard_paused() && !crate::browser_health::is_blocked()
     }
 }
 

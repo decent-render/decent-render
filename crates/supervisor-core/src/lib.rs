@@ -17,11 +17,13 @@
 //!   outlive the job. Auditable source is the point.
 
 pub mod artifact_fetch;
+pub mod browser_health;
 pub mod cache;
 pub mod capabilities;
 pub mod connection;
 pub mod dispatch_url;
 pub mod keepawake;
+pub mod mac_session;
 pub mod protocol;
 pub mod purge;
 pub mod runner;

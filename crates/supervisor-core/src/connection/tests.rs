@@ -109,6 +109,7 @@ fn test_register() -> RegisterMessage {
             arch: None,
         },
         last_offline_reason: None,
+        restarted_after_crash_at: None,
     }
 }
 
@@ -859,6 +860,192 @@ echo '{"type":"error","message":"boom"}'
 
     let _ = std::fs::remove_dir_all(payload_dir);
     let _ = std::fs::remove_dir_all(fail_dir);
+}
+
+/// Run one job through `run_job` with a fake runner script; return the
+/// terminal frame.
+#[cfg(unix)]
+async fn run_fake_job(job_id: &str, sha: &str) -> crate::protocol::WorkerMessage {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_c, cancel) = tokio::sync::oneshot::channel::<()>();
+    crate::runner::run_job(
+        serde_json::from_str::<crate::protocol::JobAssignMessage>(&job_assign_json(job_id, sha))
+            .unwrap(),
+        cancel,
+        tx,
+        std::time::Duration::from_secs(30),
+        1024 * 1024 * 1024,
+    )
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .expect("a terminal frame within 5s")
+        .expect("channel open")
+}
+
+/// CHROME HEALTH rule 1: a runner reporting `kind: browser-launch` (Chrome
+/// could not start, before any customer code ran) hands the job back
+/// (`jobRejected`) once per job and blocks the node; a second time the same
+/// job fails normally. The same TEXT without the kind (a composition's own
+/// error) is a plain `jobFailed` and blocks nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_chrome_launch_failure_hands_the_job_back_and_blocks_the_node() {
+    let _serial = crate::tests_support::PROCESS_TREE_TESTS.lock().await;
+    crate::browser_health::clear();
+    let pid = std::process::id();
+
+    let launch_sha = format!("test-no-chrome-{pid}");
+    let launch_dir = seed_fake_payload(
+        &launch_sha,
+        r#"#!/bin/sh
+echo '{"type":"error","message":"Chrome could not be started on this machine: Failed to launch the browser process!","kind":"browser-launch"}'
+exit 1
+"#,
+    );
+    let job = format!("job-no-chrome-{pid}");
+    match run_fake_job(&job, &launch_sha).await {
+        crate::protocol::WorkerMessage::JobRejected(r) => {
+            assert_eq!(r.job_id, job);
+            assert_eq!(r.reason, crate::protocol::RejectReason::NotAccepting);
+        }
+        other => panic!("expected jobRejected, got {other:?}"),
+    }
+    assert!(crate::browser_health::is_blocked());
+    // The same job back on this node: fail it, so it cannot circle forever.
+    let again = run_fake_job(&job, &launch_sha).await;
+    assert!(
+        matches!(again, crate::protocol::WorkerMessage::JobFailed(_)),
+        "a second hand-back of the same job must fail it, got {again:?}"
+    );
+    assert!(crate::browser_health::is_blocked());
+    crate::browser_health::clear();
+
+    // A composition that merely THROWS the launch text: no kind → jobFailed.
+    let text_sha = format!("test-launch-text-{pid}");
+    let text_dir = seed_fake_payload(
+        &text_sha,
+        r#"#!/bin/sh
+echo '{"type":"error","message":"Failed to launch the browser process!"}'
+exit 1
+"#,
+    );
+    let frame = run_fake_job(&format!("job-launch-text-{pid}"), &text_sha).await;
+    assert!(
+        matches!(frame, crate::protocol::WorkerMessage::JobFailed(_)),
+        "a composition's own error text must fail normally, got {frame:?}"
+    );
+    assert!(!crate::browser_health::is_blocked());
+
+    let _ = std::fs::remove_dir_all(launch_dir);
+    let _ = std::fs::remove_dir_all(text_dir);
+}
+
+/// CHROME HEALTH rule 3: the node's self-test runs the payload's runner with
+/// `DECENT_RUNNER_SELF_TEST=1`, no stdin, and reads its one `selfTest` event.
+/// A runner predating the self-test (no event) is "unsupported", not a
+/// failure.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_self_test_runs_the_payload_runner_and_reads_its_report() {
+    use crate::runner::{run_self_test, SelfTestFailureKind, SelfTestOutcome};
+    let _serial = crate::tests_support::PROCESS_TREE_TESTS.lock().await;
+    let pid = std::process::id();
+    let browser_dir = tempfile::tempdir().unwrap();
+    let fake_browser = browser_dir.path().join("chrome");
+    std::fs::write(&fake_browser, "#!/bin/sh\nexit 0\n").unwrap();
+
+    let passed = seed_fake_payload(
+        &format!("test-selftest-pass-{pid}"),
+        r#"#!/bin/sh
+[ "$DECENT_RUNNER_SELF_TEST" = "1" ] || { echo '{"type":"error","message":"not in self-test mode"}'; exit 1; }
+read -r line && { echo '{"type":"error","message":"stdin must be closed"}'; exit 1; }
+echo '{"type":"selfTest","ok":true,"wallMs":1180,"webgpu":true}'
+"#,
+    );
+    assert_eq!(
+        run_self_test(&passed, Some(&fake_browser)).await,
+        SelfTestOutcome::Passed {
+            wall_ms: 1180,
+            webgpu: Some(true)
+        }
+    );
+
+    let failed = seed_fake_payload(
+        &format!("test-selftest-fail-{pid}"),
+        r#"#!/bin/sh
+echo 'renderer chatter that is not JSON'
+echo '{"type":"selfTest","ok":false,"kind":"browser-launch","message":"Chrome could not be started on this machine","wallMs":8000}'
+exit 1
+"#,
+    );
+    assert_eq!(
+        run_self_test(&failed, Some(&fake_browser)).await,
+        SelfTestOutcome::Failed {
+            kind: SelfTestFailureKind::BrowserLaunch,
+            message: "Chrome could not be started on this machine".into()
+        }
+    );
+
+    let old = seed_fake_payload(
+        &format!("test-selftest-old-{pid}"),
+        r#"#!/bin/sh
+echo '{"type":"error","message":"JSON Parse error: Unexpected EOF"}'
+exit 1
+"#,
+    );
+    assert!(matches!(
+        run_self_test(&old, Some(&fake_browser)).await,
+        SelfTestOutcome::Unsupported(_)
+    ));
+
+    let missing = seed_fake_payload(
+        &format!("test-selftest-missing-{pid}"),
+        r#"#!/bin/sh
+echo '{"type":"selfTest","ok":false,"kind":"missing","message":"this runner package has no self-test project","wallMs":0}'
+exit 1
+"#,
+    );
+    assert!(matches!(
+        run_self_test(&missing, Some(&fake_browser)).await,
+        SelfTestOutcome::Unsupported(_)
+    ));
+
+    // A runner that crashes without a word: FAILED (must not unblock).
+    let crashed = seed_fake_payload(
+        &format!("test-selftest-crash-{pid}"),
+        "#!/bin/sh\nexit 139\n",
+    );
+    assert!(matches!(
+        run_self_test(&crashed, Some(&fake_browser)).await,
+        SelfTestOutcome::Failed { .. }
+    ));
+    // No browser cached: never run (Remotion would download Chrome).
+    assert!(matches!(
+        run_self_test(&passed, None).await,
+        SelfTestOutcome::Unsupported(_)
+    ));
+    // TMPDIR points into the purged workdir.
+    let tmp_probe = seed_fake_payload(
+        &format!("test-selftest-tmp-{pid}"),
+        r#"#!/bin/sh
+case "$TMPDIR" in *self-test*) echo '{"type":"selfTest","ok":true,"wallMs":1,"webgpu":null}';; *) echo '{"type":"selfTest","ok":false,"kind":"render","message":"TMPDIR not in workdir","wallMs":1}';; esac
+"#,
+    );
+    assert!(matches!(
+        run_self_test(&tmp_probe, Some(&fake_browser)).await,
+        SelfTestOutcome::Passed { .. }
+    ));
+
+    let nothing = test_worker_root().join(format!("payloads/test-selftest-none-{pid}"));
+    assert!(matches!(
+        run_self_test(&nothing, Some(&fake_browser)).await,
+        SelfTestOutcome::Unsupported(_)
+    ));
+
+    for dir in [passed, failed, old, missing, crashed, tmp_probe] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 /// Workdirs (see `WorkDir::new`) still on disk for the given job id.
@@ -1970,6 +2157,75 @@ async fn a_dashboard_pause_refuses_jobs_and_is_remembered() {
     assert!(!obs.is_available());
 }
 
+/// CHROME HEALTH (2026-12-09): while Chrome can't start, the node refuses
+/// assignments (dispatch requeues them, attempt refunded) and its heartbeats
+/// say `available: false`, so dispatch stops choosing it.
+#[tokio::test]
+async fn a_node_whose_chrome_cannot_start_refuses_jobs_and_says_unavailable() {
+    crate::browser_health::mark_blocked(
+        "Failed to launch the browser process!",
+        std::time::Instant::now(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = fast_config(port);
+    let register = test_register();
+    let obs = Observability::default();
+    obs.set_allow_real_jobs(true);
+    let obs_client = obs.clone();
+
+    let client =
+        tokio::spawn(async move { run(&config, &register, &obs_client, never_shutdown()).await });
+
+    let (mut ws, _uri) = accept_ws(&listener).await;
+    let _register = next_text(&mut ws).await;
+    ws.send(Message::Text(
+			r#"{"type":"jobAssign","tenant":"driffs","jobId":"job-no-chrome","attempt":2,"kind":"gpu","durationFrames":10,"fps":30,"codec":"h264","bundleSha256":"s","bundleGetUrl":"u","payloadSha256":"p","payloadGetUrl":"u","inputPropsGetUrl":"u","assetGetUrls":[],"outputPutUrl":"u","outputKey":"k","purgeAfter":true}"#.into(),
+		))
+		.await
+		.unwrap();
+
+    let mut rejection = None;
+    let mut accepted = false;
+    let mut heartbeats = Vec::new();
+    while let Some(Ok(frame)) = ws.next().await {
+        if let Message::Text(t) = frame {
+            let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+            match v["type"].as_str() {
+                Some("jobRejected") => rejection = Some(v),
+                Some("jobAccepted") => accepted = true,
+                Some("heartbeat") => heartbeats.push(v),
+                _ => {}
+            }
+        }
+    }
+    client.await.unwrap().expect("clean exit");
+    crate::browser_health::clear();
+
+    assert!(
+        !accepted,
+        "a node whose Chrome cannot start must not accept"
+    );
+    let rejection = rejection.expect("a jobRejected frame");
+    assert_eq!(rejection["jobId"], "job-no-chrome");
+    assert_eq!(rejection["attempt"], 2);
+    assert_eq!(rejection["reason"], "not-accepting");
+    assert!(!heartbeats.is_empty());
+    assert!(
+        heartbeats.iter().all(|h| h["available"] == false),
+        "{heartbeats:?}"
+    );
+    // And why (2026-12-09): Chrome, or nobody logged in if the test Mac
+    // happens to sit at the login window.
+    assert!(
+        heartbeats
+            .iter()
+            .all(|h| h["notReadyReason"] == "chrome-cannot-start"
+                || h["notReadyReason"] == "nobody-logged-in"),
+        "{heartbeats:?}"
+    );
+}
+
 /// The local switch (TUI `p`, `decent available off`) travels on every
 /// heartbeat as `available`, so dispatch stops assigning.
 #[tokio::test]
@@ -2001,6 +2257,12 @@ async fn heartbeats_carry_the_local_switch() {
     assert!(!heartbeats.is_empty());
     assert!(
         heartbeats.iter().all(|h| h["available"] == false),
+        "{heartbeats:?}"
+    );
+    assert!(
+        heartbeats
+            .iter()
+            .all(|h| h["notReadyReason"] == "paused-here"),
         "{heartbeats:?}"
     );
 }

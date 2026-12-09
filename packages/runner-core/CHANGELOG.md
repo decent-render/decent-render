@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.3.0 — 2026-12-09
+
+- **Chrome is started through Remotion, once per attempt.** Runner apps can
+  now inject Remotion's `openBrowser` next to the render functions
+  (`runRunner({openBrowser, renderMedia, renderStill, selectComposition})`).
+  Each render attempt then starts ONE Chrome with the render's exact settings
+  (`chrome-for-testing`, `gl: 'angle'`, the browser the supervisor
+  resolved), shares it with `selectComposition` and `renderMedia` /
+  `renderStill` (`puppeteerInstance`), and closes it. Before, select and
+  render each started their own Chrome. The packet-25 delayRender retry
+  still gets a fresh Chrome. Without `openBrowser` the old behaviour stays.
+- **`kind: 'browser-launch'` on the `error` event.** A Chrome that cannot
+  start throws `BrowserLaunchError` before any customer code has run, and the
+  runner reports it with this kind, so the node hands the job back instead
+  of failing it (a composition throwing the same text is NOT this kind).
+- **Self-test.** `DECENT_RUNNER_SELF_TEST=1` renders frame 0 of the
+  payload's own `self-test/` project (composition `DecentSelfTest`) through
+  the same path as a job — openBrowser, selectComposition, renderStill,
+  verifyStillOutput — and emits one `selfTest` event
+  (`{ok:true, wallMs, webgpu}` or `{ok:false, kind:'browser-launch'|'render'|'missing', message, wallMs}`).
+  Nothing is downloaded or uploaded. The supervisor uses it to decide
+  whether the machine can take jobs.
+- Runner stdout contract: the two additions are in
+  `packages/protocol/fixtures/runner-stdout-v1.json` (accept and reject
+  cases), parsed by both this package and the supervisor.
+
 ## 0.2.1 — 2026-12-09
 
 - **Upload only to public hosts**: the output upload link may now come from a

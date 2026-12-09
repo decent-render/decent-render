@@ -11,7 +11,7 @@ use tokio::sync::oneshot;
 
 use crate::protocol::{
     JobAssignMessage, JobCompleteMessage, JobFailedMessage, JobMetrics, JobProgressMessage,
-    WorkerMessage,
+    JobRejectedMessage, RejectReason, WorkerMessage,
 };
 use crate::purge::WorkDir;
 
@@ -187,8 +187,109 @@ enum RunnerEvent {
     },
     Error {
         message: String,
+        /// CHROME HEALTH (runner-core 0.3.0): `browser-launch` = Chrome
+        /// could not be started, before any customer code ran. Absent for
+        /// the job's own failures and on older runners.
+        #[serde(default, deserialize_with = "present_error_kind")]
+        kind: Option<RunnerErrorKind>,
+    },
+    /// CHROME HEALTH (runner-core 0.3.0): the single event of a runner
+    /// started with `DECENT_RUNNER_SELF_TEST=1`.
+    SelfTest(SelfTestEvent),
+}
+
+/// Why a runner reported an `error` (runner-core 0.3.0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RunnerErrorKind {
+    BrowserLaunch,
+}
+
+/// The runner's self-test report. `ok` picks the shape; each shape's fields
+/// are all required (the shared fixtures pin the exact contract).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum SelfTestEvent {
+    Passed {
+        ok: TrueLiteral,
+        #[serde(rename = "wallMs")]
+        wall_ms: u64,
+        /// Present but nullable: null = the project could not tell.
+        #[serde(deserialize_with = "nullable_bool")]
+        webgpu: Option<bool>,
+    },
+    Failed {
+        ok: FalseLiteral,
+        kind: SelfTestFailureKind,
+        #[serde(deserialize_with = "crate::protocol::non_empty_string")]
+        message: String,
+        #[serde(rename = "wallMs")]
+        wall_ms: u64,
     },
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SelfTestFailureKind {
+    BrowserLaunch,
+    Render,
+    Missing,
+}
+
+/// Deserializes only from JSON `true`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrueLiteral;
+/// Deserializes only from JSON `false`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FalseLiteral;
+
+impl<'de> Deserialize<'de> for TrueLiteral {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        if bool::deserialize(d)? {
+            Ok(TrueLiteral)
+        } else {
+            Err(serde::de::Error::custom("expected true"))
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for FalseLiteral {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        if bool::deserialize(d)? {
+            Err(serde::de::Error::custom("expected false"))
+        } else {
+            Ok(FalseLiteral)
+        }
+    }
+}
+
+/// An OPTIONAL field that, when present, must be a real kind: `null` is
+/// refused, exactly like the zod schema (`kind` absent => None via default).
+fn present_error_kind<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<RunnerErrorKind>, D::Error> {
+    RunnerErrorKind::deserialize(d).map(Some)
+}
+
+/// A REQUIRED field whose value may be null (plain `Option` would make it
+/// optional, and the contract says it must be present).
+fn nullable_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    Option::<bool>::deserialize(d)
+}
+
+/// CHROME HEALTH: the runner reported that Chrome could not be started for
+/// this job (runner-core 0.3.0 `kind: browser-launch`). Carried through
+/// `run_job_inner`'s error so `run_job` can hand the job back.
+#[derive(Debug)]
+pub struct BrowserLaunchFailure(pub String);
+
+impl std::fmt::Display for BrowserLaunchFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BrowserLaunchFailure {}
 
 fn home_dir() -> anyhow::Result<PathBuf> {
     std::env::var_os("HOME")
@@ -370,7 +471,7 @@ pub async fn ensure_browser(assign: &JobAssignMessage) -> anyhow::Result<Option<
 /// publisher knows exactly what it downloaded and the supervisor should not be
 /// guessing per-platform nested layouts (`.../mac-arm64/chrome-mac-arm64/Google
 /// Chrome for Testing.app/Contents/MacOS/...`) that differ per OS.
-fn browser_executable_in(dir: &Path) -> anyhow::Result<PathBuf> {
+pub(crate) fn browser_executable_in(dir: &Path) -> anyhow::Result<PathBuf> {
     let manifest = dir.join("executable");
     let contents = std::fs::read_to_string(&manifest)
         .with_context(|| format!("read browser manifest {}", manifest.display()))?;
@@ -773,6 +874,29 @@ pub async fn run_job(
             JobOutcome::Complete
         }
         Err(err) => {
+            if let Some(launch) = err.downcast_ref::<BrowserLaunchFailure>() {
+                // CHROME HEALTH rule 1: Chrome could not start on THIS
+                // machine, before any customer code ran (the runner says so
+                // with `kind: browser-launch`). Hand the job back — dispatch
+                // requeues it, attempt refunded — at most once per job on
+                // this node, and block the node until a self-test passes.
+                let first_time = crate::browser_health::on_browser_launch_failure(
+                    &job_id,
+                    &launch.0,
+                    std::time::Instant::now(),
+                );
+                if first_time {
+                    tracing::warn!(job_id = %job_id, "Chrome can't start on this node; handing the job back");
+                    let _ = tx.send(WorkerMessage::JobRejected(JobRejectedMessage {
+                        tenant,
+                        job_id,
+                        attempt,
+                        reason: RejectReason::NotAccepting,
+                    }));
+                    return JobOutcome::Failed;
+                }
+                tracing::warn!(job_id = %job_id, "Chrome can't start on this node; job already handed back once, failing it");
+            }
             let _ = tx.send(WorkerMessage::JobFailed(JobFailedMessage {
                 tenant,
                 job_id,
@@ -800,6 +924,7 @@ async fn run_job_inner(
         ));
     }
     let browser = ensure_browser(&assign).await?;
+    crate::browser_health::remember_runtime(&payload_dir, browser.as_deref());
     // Sleep assertion (packet 18): held for EXACTLY this job's lifetime —
     // acquired once the job is committed (in run_job, above) and released
     // there via release_blocking after this body returns: success, failure,
@@ -1068,12 +1193,18 @@ async fn run_job_inner(
                             upload_receipt = Some(size_in_bytes);
                         }
                     }
-                    RunnerEvent::Error { message } => {
+                    RunnerEvent::SelfTest(_) => {
+                        tracing::warn!(job_id = %assign.job_id, "ignoring a selfTest event during a job");
+                    }
+                    RunnerEvent::Error { message, kind } => {
                         // ITEM 4: an `error` event does not imply exit — the
                         // runner may keep running (or keep Chrome running)
                         // after emitting it. Kill it BEFORE `Drop` purges the
                         // workdir out from under a live tree.
                         terminate_child(&mut child, browser_pidfile.as_deref()).await;
+                        if kind == Some(RunnerErrorKind::BrowserLaunch) {
+                            return Err(BrowserLaunchFailure(message).into());
+                        }
                         return Err(anyhow!(message));
                     }
                 }
@@ -1374,9 +1505,180 @@ junk
     }
 }
 
+/// How long a self-test may take before it counts as failed. Generous: the
+/// first Chrome start on a cold Mac took 11–12 s in tests (2026-12-09).
+const SELF_TEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// What the runner's self-test said (CHROME HEALTH).
+#[derive(Debug, Clone, PartialEq)]
+pub enum SelfTestOutcome {
+    /// One frame rendered through the real path.
+    Passed { wall_ms: u64, webgpu: Option<bool> },
+    /// The machine cannot render right now.
+    Failed {
+        kind: SelfTestFailureKind,
+        message: String,
+    },
+    /// This payload cannot self-test (runner-core before 0.3.0, or no
+    /// self-test project inside). Says nothing about the machine.
+    Unsupported(String),
+}
+
+/// Run the payload's runner in self-test mode (`DECENT_RUNNER_SELF_TEST=1`):
+/// one tiny frame through the real render path — the SAME runner binary,
+/// browser wrapper, allowlisted environment, process group and Chrome
+/// cleanup as a job. Nothing is downloaded or uploaded; the private workdir
+/// is purged.
+pub async fn run_self_test(payload_dir: &Path, browser: Option<&Path>) -> SelfTestOutcome {
+    match run_self_test_inner(payload_dir, browser).await {
+        Ok(outcome) => outcome,
+        Err(e) => SelfTestOutcome::Failed {
+            kind: SelfTestFailureKind::Render,
+            message: format!("{e:#}"),
+        },
+    }
+}
+
+async fn run_self_test_inner(
+    payload_dir: &Path,
+    browser: Option<&Path>,
+) -> anyhow::Result<SelfTestOutcome> {
+    let runner = payload_dir.join("decent-render-runner");
+    if !runner.exists() {
+        return Ok(SelfTestOutcome::Unsupported(format!(
+            "no runner at {}",
+            runner.display()
+        )));
+    }
+    // No browser cached: the runner would make Remotion download ~1 GB of
+    // Chrome. A self-test never downloads; it cannot run here yet (the next
+    // job fetches the browser).
+    if browser.is_none() {
+        return Ok(SelfTestOutcome::Unsupported(
+            "no browser on this Mac yet".to_string(),
+        ));
+    }
+    let workdir = WorkDir::new("self-test").context("create self-test workdir")?;
+    #[cfg(unix)]
+    let browser_pidfile = browser
+        .map(|executable| write_browser_wrapper(workdir.path(), executable))
+        .transpose()
+        .context("install browser exec wrapper")?
+        .map(|(_wrapper, pidfile)| pidfile);
+    let mut command = Command::new(&runner);
+    apply_child_env(
+        &mut command,
+        std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
+    );
+    command.env("DECENT_RUNNER_SELF_TEST", "1");
+    // Everything the self-test writes (its PNG dir, Chrome's temp profile)
+    // lands in the workdir, which is purged on every exit path.
+    command.env("TMPDIR", workdir.path());
+    #[cfg(unix)]
+    if browser.is_some() {
+        command.env(
+            "DECENT_BROWSER_EXECUTABLE",
+            workdir.path().join(".decent-browser-wrapper"),
+        );
+    }
+    #[cfg(not(unix))]
+    if let Some(executable) = browser {
+        command.env("DECENT_BROWSER_EXECUTABLE", executable);
+    }
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command
+        .current_dir(workdir.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("spawn runner {}", runner.display()))?;
+    #[cfg(unix)]
+    let pidfile = browser_pidfile.as_deref();
+    #[cfg(not(unix))]
+    let pidfile: Option<&Path> = None;
+    let Some(stdout) = child.stdout.take() else {
+        terminate_child(&mut child, pidfile).await;
+        return Err(anyhow!("self-test runner has no stdout"));
+    };
+    let mut lines = BufReader::new(stdout).lines();
+    // A runner predating the self-test ignores the variable, reads a
+    // jobAssign from the closed stdin, reports an error and exits: the
+    // stream then ends without a selfTest event ("unsupported").
+    let read = async {
+        let mut saw_error = false;
+        while let Ok(Some(line)) = lines.next_line().await {
+            match serde_json::from_str::<RunnerEvent>(&line) {
+                Ok(RunnerEvent::SelfTest(event)) => return Ok(event),
+                Ok(RunnerEvent::Error { .. }) => saw_error = true,
+                _ => {}
+            }
+        }
+        Err(saw_error)
+    };
+    let event = tokio::time::timeout(SELF_TEST_TIMEOUT, read).await;
+    // Always the full cleanup a job gets: runner group, then the recorded
+    // Chrome trees (Chrome leaves the runner's group).
+    terminate_child(&mut child, pidfile).await;
+    drop(workdir);
+    Ok(match event {
+        Err(_) => SelfTestOutcome::Failed {
+            kind: SelfTestFailureKind::Render,
+            message: format!(
+                "the self-test did not finish within {} seconds",
+                SELF_TEST_TIMEOUT.as_secs()
+            ),
+        },
+        // An older runner ignores the self-test variable, reads a jobAssign
+        // from the closed stdin and reports that as an `error`: it cannot
+        // self-test, which says nothing about the machine.
+        Ok(Err(true)) => SelfTestOutcome::Unsupported(
+            "this runner package cannot self-test (runner-core before 0.3.0)".to_string(),
+        ),
+        // A runner that exits without a word crashed: that IS a failure (it
+        // must not unblock the node).
+        Ok(Err(false)) => SelfTestOutcome::Failed {
+            kind: SelfTestFailureKind::Render,
+            message: "the runner exited without a self-test result".to_string(),
+        },
+        Ok(Ok(SelfTestEvent::Passed {
+            wall_ms, webgpu, ..
+        })) => SelfTestOutcome::Passed { wall_ms, webgpu },
+        Ok(Ok(SelfTestEvent::Failed {
+            kind: SelfTestFailureKind::Missing,
+            message,
+            ..
+        })) => SelfTestOutcome::Unsupported(message),
+        Ok(Ok(SelfTestEvent::Failed { kind, message, .. })) => {
+            SelfTestOutcome::Failed { kind, message }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Manual, against a REAL payload and Chrome:
+    /// `DECENT_TEST_PAYLOAD=<unpacked payload dir> DECENT_TEST_CHROME=<Chrome
+    /// for Testing executable> cargo test -p supervisor-core real_self_test
+    /// -- --ignored --nocapture`. Proves the node's spawn (env allowlist,
+    /// browser wrapper, TMPDIR in the workdir, cleanup) with real Remotion.
+    #[tokio::test]
+    #[ignore = "needs a real payload and Chrome; run by hand"]
+    async fn real_self_test_passes() {
+        let payload = std::env::var("DECENT_TEST_PAYLOAD").expect("DECENT_TEST_PAYLOAD");
+        let chrome = std::env::var("DECENT_TEST_CHROME").expect("DECENT_TEST_CHROME");
+        let started = std::time::Instant::now();
+        let outcome = run_self_test(Path::new(&payload), Some(Path::new(&chrome))).await;
+        println!("real self-test: {outcome:?} in {:?}", started.elapsed());
+        assert!(
+            matches!(outcome, SelfTestOutcome::Passed { .. }),
+            "{outcome:?}"
+        );
+    }
 
     // ── F2 (verify F-3): the progress forwarding hop is pinned ──────────
 
@@ -1848,6 +2150,7 @@ env
                 RunnerEvent::Done { .. } => "done",
                 RunnerEvent::Uploaded { .. } => "uploaded",
                 RunnerEvent::Error { .. } => "error",
+                RunnerEvent::SelfTest(_) => "selfTest",
             };
             assert_eq!(
                 actual, expected,

@@ -76,10 +76,37 @@ export const runnerEventSchema = z.discriminatedUnion('type', [
 		outputKey: z.string().min(1),
 		sizeInBytes: z.number().int().nonnegative(),
 	}),
+	/**
+	 * `kind` (0.3.0, optional): `browser-launch` = Chrome could not be
+	 * started, before any customer code ran — the machine's fault, so the
+	 * node hands the job back instead of failing it. Absent = the job's own
+	 * failure (and every runner before 0.3.0).
+	 */
 	z.object({
 		type: z.literal('error'),
 		message: z.string().min(1),
+		kind: z.literal('browser-launch').optional(),
 	}),
+	/**
+	 * SELF-TEST (0.3.0): the one event of `DECENT_RUNNER_SELF_TEST=1` —
+	 * a tiny render through the real path (see self-test.ts). `webgpu` is
+	 * informational (null = the project could not tell).
+	 */
+	z.discriminatedUnion('ok', [
+		z.object({
+			type: z.literal('selfTest'),
+			ok: z.literal(true),
+			wallMs: z.number().int().nonnegative(),
+			webgpu: z.boolean().nullable(),
+		}),
+		z.object({
+			type: z.literal('selfTest'),
+			ok: z.literal(false),
+			kind: z.enum(['browser-launch', 'render', 'missing']),
+			message: z.string().min(1),
+			wallMs: z.number().int().nonnegative(),
+		}),
+	]),
 ]);
 
 export type RunnerEvent = z.infer<typeof runnerEventSchema>;

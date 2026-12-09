@@ -255,6 +255,58 @@ impl CanceledJob {
 /// never stopped, has no teardown to witness, and already purged on its
 /// success path — acking it would fabricate a stop and silently deflate the
 /// complete-race rate Q19-iv measures.
+/// CHROME HEALTH, once a second: start a due self-test, and mirror the
+/// block and the last self-test into the status (one log line per change).
+fn browser_health_tick(obs: &Observability) {
+    use crate::browser_health as bh;
+    if let Some(runtime) = bh::claim_due_check(Instant::now()) {
+        match runtime {
+            Some(runtime) => {
+                tokio::spawn(async move {
+                    let outcome = crate::runner::run_self_test(
+                        &runtime.payload_dir,
+                        runtime.browser.as_deref(),
+                    )
+                    .await;
+                    tracing::info!(?outcome, "self-test finished");
+                    bh::finish_check(&outcome, Instant::now(), std::time::SystemTime::now());
+                });
+            }
+            // No payload known to test: lift the block and let the next job
+            // be the test (a launch failure blocks again).
+            None => bh::finish_check(
+                &crate::runner::SelfTestOutcome::Unsupported(
+                    "no runner package on this Mac yet".to_string(),
+                ),
+                Instant::now(),
+                std::time::SystemTime::now(),
+            ),
+        }
+    }
+    let now_blocked = bh::blocked_reason();
+    let last = bh::last_self_test();
+    let mut changed = None;
+    obs.update_status(|s| {
+        if s.browser_unavailable != now_blocked {
+            changed = Some((s.browser_unavailable.is_some(), now_blocked.clone()));
+            s.browser_unavailable = now_blocked.clone();
+        }
+        if s.last_self_test != last {
+            s.last_self_test = last.clone();
+        }
+    });
+    match changed {
+        Some((_, Some(reason))) if reason == bh::CHECKING_REASON => {}
+        Some((_, Some(reason))) => obs.log(LogLine::warn(format!(
+            "Not taking jobs: Chrome can't start on this Mac ({reason})"
+        ))),
+        Some((true, None)) => obs.log(LogLine::info(
+            "This Mac can render — taking jobs".to_string(),
+        )),
+        _ => {}
+    }
+}
+
 fn cancel_ack_predicate(outcome: JobOutcome) -> bool {
     matches!(outcome, JobOutcome::Failed)
 }
@@ -720,6 +772,25 @@ async fn run_session(
                 f.job_id, f.reason
             )));
         }
+        WorkerMessage::JobRejected(r) => {
+            // CHROME HEALTH: the runner handed a started job back because
+            // Chrome did not start. Refusals of jobs that never started
+            // carry another job id (or none is current) and change nothing.
+            let mut handed_back = false;
+            let blocked = crate::browser_health::is_blocked();
+            obs.update_status(|s| {
+                if blocked && s.current_job.as_ref().is_some_and(|j| j.id == r.job_id) {
+                    s.current_job = None;
+                    handed_back = true;
+                }
+            });
+            if handed_back {
+                obs.log(LogLine::warn(format!(
+                    "Job {} handed back to the farm: Chrome could not start on this Mac",
+                    r.job_id
+                )));
+            }
+        }
         _ => {}
     };
 
@@ -743,6 +814,23 @@ async fn run_session(
     }
 
     obs.update_status(|s| s.connection = ConnectionState::Registered);
+    // CHROME HEALTH: once per process, run the cached payload's self-test
+    // (one test frame) before the first job, so a Mac that restarted with
+    // nobody logged in steps aside here instead of failing its first job.
+    // Not under test: the tests' fake payloads have no self-test (the
+    // pieces are tested in browser_health and runner).
+    #[cfg(not(test))]
+    if let Some(runtime) = crate::runner::worker_root()
+        .ok()
+        .and_then(|root| crate::browser_health::find_cached_runtime(&root))
+    {
+        if crate::browser_health::begin_startup_check(runtime, Instant::now()) {
+            obs.log(LogLine::info(
+                "Checking that this Mac can render (one test frame)".to_string(),
+            ));
+        }
+    }
+    browser_health_tick(obs);
     // The dashboard switch is dispatch's state, not ours: every register
     // starts from "not paused by the dashboard", and a dispatch that holds
     // this device paused says so with `ping{available:false}` right after
@@ -931,6 +1019,7 @@ async fn run_session(
                     drain_in_flight_jobs(&mut in_flight, &mut draining, pending_cancel_acks).await;
                     return Ok(Disconnect::Abnormal);
                 }
+                browser_health_tick(obs);
                 match (obs.is_available(), available_keep_awake.is_some()) {
                     (true, false) => {
                         available_keep_awake = Some(crate::keepawake::AvailableKeepAwake::acquire());
@@ -986,10 +1075,17 @@ async fn run_session(
                         ));
                     }
                 }
+                // One read: `available` and the reason must agree (a heartbeat saying
+                // "not available" without a reason would show the Mac as ready).
+                let not_ready_reason = crate::browser_health::not_ready_reason(obs.locally_paused());
                 let msg = WorkerMessage::Heartbeat(HeartbeatMessage {
                     tenant: register.tenant.clone(),
                     current_job_count,
-                    available: Some(!obs.locally_paused()),
+                    // Paused here, or Chrome cannot start (CHROME HEALTH):
+                    // either way dispatch must not choose this node.
+                    available: Some(not_ready_reason.is_none()),
+                    // And why, so the Macs page can say it (2026-12-09).
+                    not_ready_reason,
                 });
                 if sink.send(Message::Text(send(msg))).await.is_err() {
                     // PACKET 5: the socket died with a job still in flight —
@@ -1019,6 +1115,20 @@ async fn run_session(
                         Some((c.job_id.as_str(), c.attempt))
                     }
                     WorkerMessage::JobFailed(f) => Some((f.job_id.as_str(), f.attempt)),
+                    // CHROME HEALTH: run_job hands a started job back with
+                    // jobRejected. Only that one is terminal: the loop's own
+                    // refusals are for jobs that never became in-flight,
+                    // and the block is set before the frame is sent.
+                    WorkerMessage::JobRejected(r)
+                        if crate::browser_health::is_blocked()
+                            && frame_is_for(
+                                in_flight.as_ref().map(|j| (j.job_id.as_str(), j.attempt)),
+                                r.job_id.as_str(),
+                                r.attempt,
+                            ) =>
+                    {
+                        Some((r.job_id.as_str(), r.attempt))
+                    }
                     _ => None,
                 };
                 // A terminal frame for a job dispatch already canceled is the
@@ -1046,6 +1156,12 @@ async fn run_session(
                         canceled_job.as_ref().map(CanceledJob::pair),
                         c.job_id.as_str(),
                         c.attempt,
+                    ),
+                    // A hand-back racing a cancel is the cancel's outcome.
+                    WorkerMessage::JobRejected(r) => frame_is_for(
+                        canceled_job.as_ref().map(CanceledJob::pair),
+                        r.job_id.as_str(),
+                        r.attempt,
                     ),
                     _ => false,
                 };
@@ -1112,6 +1228,9 @@ async fn run_session(
                         }
                         WorkerMessage::JobComplete(c) => {
                             (c.job_id.as_str(), "jobComplete", JobOutcome::Complete)
+                        }
+                        WorkerMessage::JobRejected(r) => {
+                            (r.job_id.as_str(), "jobRejected", JobOutcome::Failed)
                         }
                         _ => unreachable!("suppress_after_cancel only set for terminal frames"),
                     };
@@ -1210,9 +1329,14 @@ async fn run_session(
                                         if !obs.is_available() {
                                             // Paused here or on the dashboard; dispatch
                                             // may not have seen the switch yet.
-                                            tracing::warn!(job_id = %assign.job_id, "refusing jobAssign; node is paused");
+                                            let why = if crate::browser_health::is_blocked() {
+                                                "Chrome can't start on this Mac"
+                                            } else {
+                                                "this node is paused"
+                                            };
+                                            tracing::warn!(job_id = %assign.job_id, why, "refusing jobAssign");
                                             obs.log(LogLine::warn(format!(
-                                                "Job {} assigned but refused — this node is paused",
+                                                "Job {} assigned but refused — {why}",
                                                 assign.job_id
                                             )));
                                             let _ = worker_tx.send(WorkerMessage::JobRejected(JobRejectedMessage {

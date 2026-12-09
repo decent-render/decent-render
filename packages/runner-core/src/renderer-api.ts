@@ -43,9 +43,39 @@ type SharedRenderOptions = {
    * Present only when the job carries delivery.
    */
   envVariables?: Record<string, string>;
+  /**
+   * CHROME HEALTH (0.3.0): the Chrome this attempt opened with
+   * {@link RendererApi.openBrowser}. Remotion reuses it instead of starting
+   * its own, so select + render share ONE Chrome per attempt. Absent when
+   * the runner app does not inject `openBrowser` (each call then starts its
+   * own Chrome, the pre-0.3.0 behaviour).
+   */
+  puppeteerInstance?: ClosableBrowser;
+};
+
+/** The slice of Remotion's `HeadlessBrowser` runner-core uses. */
+export type ClosableBrowser = {
+  close: (options: {silent: boolean}) => Promise<unknown>;
+};
+
+/** Exactly the Chrome a render uses: same executable, mode and GL. */
+export type OpenBrowserOptions = {
+  browserExecutable: string | null;
+  chromeMode: 'chrome-for-testing';
+  chromiumOptions: {gl: 'angle'};
 };
 
 export type RendererApi<TComposition extends MinimalComposition> = {
+  /**
+   * CHROME HEALTH (0.3.0), optional: Remotion's `openBrowser`, injected by
+   * the versioned runner app like the render functions. With it, every
+   * render attempt starts Chrome FIRST, through Remotion itself, with the
+   * render's own settings — so a Chrome that cannot start is known before
+   * any customer code runs, and is reported as `kind: 'browser-launch'`
+   * (the node hands the job back instead of failing it). It also powers the
+   * runner's self-test.
+   */
+  openBrowser?: (browser: 'chrome', options: OpenBrowserOptions) => Promise<ClosableBrowser>;
   selectComposition: (options: SharedRenderOptions & {id: string}) => Promise<TComposition>;
   renderMedia: (
     options: SharedRenderOptions & {

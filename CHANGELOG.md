@@ -8,6 +8,54 @@ The format follows Keep a Changelog and semantic versioning.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A Mac whose Chrome can't start no longer fails customers' jobs.** On
+  2026-12-09 Mac-min-1 restarted after a crash with nobody logged in; the
+  node still took a job, Chrome could not start ("Failed to launch the
+  browser process"), and the job failed for the customer.
+  - With runner packages built on runner-core 0.3.0, the runner starts
+    Chrome first, through Remotion's own `openBrowser` with the render's
+    settings, and reports a failure there as its own error kind
+    (`browser-launch`) — before any customer code runs, so a composition
+    that merely throws the same text still fails normally.
+  - The node then hands the job back (`jobRejected`): dispatch puts it back
+    in line with the attempt refunded, and nobody is charged. A node hands a
+    given job back at most once, so no job can circle the fleet for free.
+  - The node then takes no jobs and tells dispatch so (heartbeat
+    `available: false`). `decent status` says "Chrome can't start on this
+    Mac … Logging in to the Mac's desktop usually fixes it", `decent doctor`
+    shows a FAIL `chrome` line, and the TUI shows it in yellow.
+  - It recovers by itself: it runs the runner package's self-test — one
+    tiny frame through the real render path, same Chrome and settings as a
+    job, nothing downloaded or uploaded — after 1, 2, 5, 10 and then every
+    15 minutes, and takes jobs again on the first pass. The same self-test
+    runs once when the node starts, before its first job. `decent status`
+    and `doctor` show the last result (time, duration, WebGPU yes/no).
+  - Older runner packages cannot self-test; the node then behaves as before.
+  - Dispatch already requeues a refused job, including one that had started,
+    so the hand-back itself needs no farm change.
+- **The farm learns why a Mac takes no jobs, and about crashes.** The
+  heartbeat carries an optional `notReadyReason` (`paused-here`,
+  `nobody-logged-in`, `chrome-cannot-start`, `checking`) whenever it says
+  `available: false`, and the register carries `restartedAfterCrashAt` when
+  this boot followed a macOS kernel panic (read from the Mac's own panic
+  reports in `/Library/Logs/DiagnosticReports`). Both are new optional
+  fields: older dispatches ignore them.
+- **`decent status` names a logged-out Mac**: "nobody is logged in to this
+  Mac's desktop, so Chrome can't start…".
+
+### Changed
+
+- **`decent doctor` no longer says a system service needs no login.** The
+  service stays connected without one, but Chrome cannot start without a
+  logged-in desktop (Mac-min-1, 2026-12-09). New `desktop` check (FAIL while
+  nobody is logged in); `auto-login` is now checked in system mode too (WARN
+  when off, naming FileVault when that blocks it); `auto-logout` is a FAIL in
+  both modes; the `filevault` line says it also rules out automatic login;
+  new `crash` line when this Mac restarted after a kernel panic, with the
+  UTC time and where the report is.
+
 ## [0.0.15] - 2026-12-08
 
 Everything listed under 0.0.14 below. 0.0.14 was tagged but never published:

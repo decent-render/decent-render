@@ -231,6 +231,32 @@ pub(crate) fn set_locally_paused(config_dir: &std::path::Path, paused: bool) -> 
     Ok(())
 }
 
+/// `availability_line`, plus CHROME HEALTH: when both switches are on but
+/// Chrome can't start, say so (the switches still win: they are the
+/// operator's own choice and the first thing to undo).
+pub(crate) fn availability_text(
+    locally_paused: bool,
+    dashboard_paused: bool,
+    browser_unavailable: Option<&str>,
+    nobody_logged_in: bool,
+) -> String {
+    match browser_unavailable {
+        Some(reason) if !locally_paused && !dashboard_paused => {
+            if reason == supervisor_core::browser_health::CHECKING_REASON {
+                "checking that this Mac can render (a few seconds)".to_string()
+            } else if nobody_logged_in {
+                "no — nobody is logged in to this Mac's desktop, so Chrome can't start and it takes no jobs. Log in (for restarts: turn on automatic login); the node checks again by itself".to_string()
+            } else {
+                format!(
+                    "no — {} (last check: {reason})",
+                    supervisor_core::browser_health::BLOCKED_SENTENCE
+                )
+            }
+        }
+        _ => availability_line(locally_paused, dashboard_paused).to_string(),
+    }
+}
+
 /// One plain sentence for `decent status` and the TUI.
 pub(crate) fn availability_line(locally_paused: bool, dashboard_paused: bool) -> &'static str {
     match (locally_paused, dashboard_paused) {
@@ -292,6 +318,11 @@ struct DaemonSnapshot {
     available_keep_awake: Option<KeepAwakeState>,
     locally_paused: bool,
     dashboard_paused: bool,
+    /// CHROME HEALTH: why Chrome can't start, while it can't. `None` for a
+    /// healthy node or a daemon predating the line.
+    browser_unavailable: Option<String>,
+    /// CHROME HEALTH: one line about the last self-test.
+    last_self_test: Option<String>,
     jobs_completed: u64,
     jobs_failed: u64,
     jobs_canceled: u64,
@@ -354,6 +385,12 @@ fn read_daemon_snapshot_from(path: &std::path::Path) -> Option<DaemonSnapshot> {
         available_keep_awake: KeepAwakeState::from_token(val("available_keep_awake")),
         locally_paused: val("locally_paused") == "true",
         dashboard_paused: val("dashboard_paused") == "true",
+        browser_unavailable: Some(val("browser_unavailable"))
+            .filter(|v| !v.is_empty())
+            .map(str::to_string),
+        last_self_test: Some(val("last_self_test"))
+            .filter(|v| !v.is_empty())
+            .map(str::to_string),
         jobs_completed: val("jobs_completed").parse().unwrap_or(0),
         jobs_failed: val("jobs_failed").parse().unwrap_or(0),
         jobs_canceled: val("jobs_canceled").parse().unwrap_or(0),
@@ -1141,6 +1178,9 @@ fn build_register(token: &str) -> RegisterMessage {
         // GPU-capable, so dispatch would send it work it could not render.
         capabilities: detect_capabilities(),
         last_offline_reason: None,
+        // A crash before this start (macOS panic report newer than the
+        // boot), so the Macs page can say "restarted after a crash".
+        restarted_after_crash_at: supervisor_core::mac_session::restarted_after_crash_at(),
     }
 }
 
@@ -1285,6 +1325,18 @@ async fn main() -> anyhow::Result<()> {
                             );
                             line("locally_paused", &s.locally_paused.to_string());
                             line("dashboard_paused", &s.dashboard_paused.to_string());
+                            // One line: the reason is a single trimmed line.
+                            line(
+                                "browser_unavailable",
+                                &s.browser_unavailable
+                                    .as_deref()
+                                    .unwrap_or("")
+                                    .replace('\n', " "),
+                            );
+                            line(
+                                "last_self_test",
+                                &s.last_self_test.as_deref().unwrap_or("").replace('\n', " "),
+                            );
                             line("jobs_completed", &s.jobs_completed.to_string());
                             line("jobs_failed", &s.jobs_failed.to_string());
                             line("jobs_canceled", &s.jobs_canceled.to_string());
@@ -1610,8 +1662,17 @@ async fn main() -> anyhow::Result<()> {
                     }
                     println!(
                         "available   : {}",
-                        availability_line(s.locally_paused, s.dashboard_paused)
+                        availability_text(
+                            s.locally_paused,
+                            s.dashboard_paused,
+                            s.browser_unavailable.as_deref(),
+                            s.browser_unavailable.is_some()
+                                && supervisor_core::mac_session::nobody_logged_in()
+                        )
                     );
+                    if let Some(test) = &s.last_self_test {
+                        println!("self-test   : {test}");
+                    }
                     println!(
                         "sleep       : {}",
                         sleep_line(s.available_keep_awake, on_battery_power())
@@ -1761,7 +1822,14 @@ async fn main() -> anyhow::Result<()> {
             let dashboard_paused = snap.as_ref().is_some_and(|s| s.dashboard_paused);
             println!(
                 "available   : {}",
-                availability_line(is_locally_paused(&dir), dashboard_paused)
+                availability_text(
+                    is_locally_paused(&dir),
+                    dashboard_paused,
+                    snap.as_ref().and_then(|s| s.browser_unavailable.as_deref()),
+                    snap.as_ref()
+                        .is_some_and(|s| s.browser_unavailable.is_some())
+                        && supervisor_core::mac_session::nobody_logged_in()
+                )
             );
             if snap.is_none() {
                 println!("(the node is not running; the switch applies when it starts)");
@@ -2384,6 +2452,35 @@ fn status_file_check() -> Check {
     }
 }
 
+/// CHROME HEALTH (2026-12-09): FAIL while the running node reports that
+/// Chrome can't start (it takes no jobs then). OK otherwise, including when
+/// the daemon is not running (the status check covers that).
+fn chrome_check(snap: Option<&DaemonSnapshot>) -> Check {
+    match snap.and_then(|s| s.browser_unavailable.as_deref()) {
+        Some(reason) if reason == supervisor_core::browser_health::CHECKING_REASON => Check {
+            name: "chrome",
+            level: Level::Ok,
+            detail: "checking that Chrome starts (a few seconds)".into(),
+        },
+        Some(reason) => Check {
+            name: "chrome",
+            level: Level::Fail,
+            detail: format!(
+                "{} Last check: {reason}",
+                supervisor_core::browser_health::BLOCKED_SENTENCE
+            ),
+        },
+        None => Check {
+            name: "chrome",
+            level: Level::Ok,
+            detail: match snap.and_then(|s| s.last_self_test.as_deref()) {
+                Some(test) => format!("no Chrome problem reported; last self-test {test}"),
+                None => "no Chrome problem reported".into(),
+            },
+        },
+    }
+}
+
 /// The dispatch health endpoint derived from Start's default dispatch URL:
 /// ws→https, wss→https, path `/health`.
 fn dispatch_health_url() -> String {
@@ -2529,6 +2626,7 @@ async fn run_doctor() -> i32 {
         token_check(),
         daemon_check(),
         status_file_check(),
+        chrome_check(read_daemon_snapshot().filter(|s| s.is_fresh()).as_ref()),
         log_check(),
         dispatch_check().await,
         disk_check(),
@@ -2580,6 +2678,12 @@ struct MacFacts {
     autorestart: Option<bool>,
     /// FileVault on. None = unknown.
     filevault_on: Option<bool>,
+    /// Nobody is logged in to the desktop right now (Chrome cannot start).
+    nobody_logged_in: bool,
+    /// This boot followed a crash (macOS panic report), unix ms.
+    restarted_after_crash_at: Option<u64>,
+    /// This account can read macOS's crash reports (admins can).
+    crash_reports_readable: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -2637,6 +2741,9 @@ impl MacFacts {
             autologin,
             autorestart: pmset_value(&current, "autorestart").map(|v| v != 0),
             filevault_on: filevault,
+            nobody_logged_in: supervisor_core::mac_session::nobody_logged_in(),
+            restarted_after_crash_at: supervisor_core::mac_session::restarted_after_crash_at(),
+            crash_reports_readable: supervisor_core::mac_session::can_read_crash_reports(),
         }
     }
 }
@@ -2660,12 +2767,18 @@ fn pmset_ac_value(custom: &str, key: &str) -> Option<u32> {
 
 #[cfg(any(target_os = "macos", test))]
 fn unattended_checks(f: &MacFacts) -> Vec<Check> {
+    // 2026-12-09: a system service stays CONNECTED without a login, but
+    // Chrome cannot start without a logged-in desktop (Mac-min-1 after a
+    // crash). So a render Mac needs someone logged in at all times: these
+    // checks say so instead of the earlier "a system service needs no login".
     let mut out = Vec::new();
     let check = |name, level, detail: &str| Check {
         name,
         level,
         detail: detail.to_string(),
     };
+    const AUTO_LOGIN_FIX: &str =
+        "System Settings > Users & Groups > Automatically log in as (needs FileVault off)";
     // Service mode.
     out.push(match (f.system_mode, f.agent_installed) {
         (true, true) => check(
@@ -2676,7 +2789,7 @@ fn unattended_checks(f: &MacFacts) -> Vec<Check> {
         (true, false) => check(
             "service",
             Level::Ok,
-            "system service: starts at boot and keeps running without a login",
+            "system service: starts at boot and stays connected without a login (rendering also needs a logged-in desktop, see desktop and auto-login)",
         ),
         (false, true) => check(
             "service",
@@ -2686,9 +2799,11 @@ fn unattended_checks(f: &MacFacts) -> Vec<Check> {
         (false, false) => check("service", Level::Warn, "not installed. Fix: decent install --system"),
     });
     let installed = f.system_mode || f.agent_installed;
-    // Sleep (only meaningful once a node is installed).
-    if installed {
-        out.push(match (f.available_keep_awake, f.ac_sleep_minutes) {
+    if !installed {
+        return out;
+    }
+    // Sleep.
+    out.push(match (f.available_keep_awake, f.ac_sleep_minutes) {
         (Some(KeepAwakeState::Held), _) => check(
             "sleep",
             Level::Ok,
@@ -2706,31 +2821,35 @@ fn unattended_checks(f: &MacFacts) -> Vec<Check> {
             "this Mac may sleep right now: the node is not running or not connected, so it holds no keep-awake. Fix: decent resume, then decent status",
         ),
     });
-    }
-    // Automatic logout.
-    let logout = f.autologout_seconds.filter(|s| *s > 0);
-    if let Some(secs) = logout {
-        let mins = secs / 60;
-        out.push(if f.system_mode {
-            check(
-                "auto-logout",
-                Level::Ok,
-                &format!("on ({mins} min), but the system service does not need a login"),
-            )
-        } else {
-            check(
-                "auto-logout",
-                Level::Fail,
-                &format!("macOS logs you out after {mins} min of inactivity, which stops the node. Fix: decent install --system (or System Settings > Privacy & Security > Advanced)"),
-            )
-        });
-    }
-    // Automatic login matters only for the agent.
-    if f.agent_installed && !f.system_mode && !f.autologin {
+    // Someone logged in right now.
+    out.push(if f.nobody_logged_in {
+        check(
+            "desktop",
+            Level::Fail,
+            &format!("nobody is logged in to this Mac's desktop, so Chrome can't start and the node takes no jobs. Fix: log in; for restarts: {AUTO_LOGIN_FIX}"),
+        )
+    } else {
+        check("desktop", Level::Ok, "someone is logged in, so Chrome can start")
+    });
+    // Automatic login: needed in both modes for rendering after a restart.
+    if !f.autologin {
         out.push(check(
             "auto-login",
             Level::Warn,
-            "after a restart the node waits until someone logs in. Fix: decent install --system",
+            &if f.filevault_on == Some(true) {
+                "after a restart nobody is logged in, so Chrome can't start until someone logs in by hand; automatic login is not possible while FileVault is on (see filevault)".to_string()
+            } else {
+                format!("after a restart nobody is logged in, so Chrome can't start until someone logs in. Fix: {AUTO_LOGIN_FIX}")
+            },
+        ));
+    }
+    // Automatic logout takes the desktop away in both modes.
+    if let Some(secs) = f.autologout_seconds.filter(|s| *s > 0) {
+        let mins = secs / 60;
+        out.push(check(
+            "auto-logout",
+            Level::Fail,
+            &format!("macOS logs you out after {mins} min of inactivity; without a logged-in desktop Chrome can't start, so the node takes no jobs. Fix: System Settings > Privacy & Security > Advanced > Log out automatically after inactivity: off"),
         ));
     }
     // Power cut.
@@ -2746,7 +2865,28 @@ fn unattended_checks(f: &MacFacts) -> Vec<Check> {
         out.push(check(
             "filevault",
             Level::Warn,
-            "after a restart this Mac waits at the FileVault password screen, and the node does not start until someone types it. For a dedicated node: System Settings > Privacy & Security > FileVault",
+            "after a restart this Mac waits at the FileVault password screen, and automatic login is not possible while FileVault is on. For a dedicated render Mac: System Settings > Privacy & Security > FileVault: off",
+        ));
+    }
+    // A crash before this boot (only knowable when the reports are readable).
+    if !f.crash_reports_readable {
+        out.push(check(
+            "crash",
+            Level::Ok,
+            &format!("this account cannot read macOS crash reports ({}), so crash restarts are not reported; an administrator account can", supervisor_core::mac_session::DIAGNOSTIC_REPORTS),
+        ));
+    }
+    if let Some(at) = f.restarted_after_crash_at {
+        let when = supervisor_core::mac_session::utc_minute(
+            std::time::UNIX_EPOCH + std::time::Duration::from_millis(at),
+        );
+        out.push(check(
+            "crash",
+            Level::Warn,
+            &format!(
+                "this Mac restarted after a crash (kernel panic) at {when}. The report is in {}",
+                supervisor_core::mac_session::DIAGNOSTIC_REPORTS
+            ),
         ));
     }
     out
@@ -2792,24 +2932,61 @@ mod unattended_doctor_tests {
             || x.detail.contains("decent")));
     }
 
+    /// Mac-min-1 on 2026-12-09: system service, crashed, restarted, nobody
+    /// logged in. Doctor must say it cannot render and why.
     #[test]
-    fn a_system_service_that_keeps_the_mac_awake_is_clean() {
+    fn the_logged_out_crash_restart_is_caught() {
+        let f = MacFacts {
+            system_mode: true,
+            available_keep_awake: Some(KeepAwakeState::Held),
+            autorestart: Some(true),
+            filevault_on: Some(false),
+            nobody_logged_in: true,
+            restarted_after_crash_at: Some(1_796_819_100_000),
+            crash_reports_readable: true,
+            ..Default::default()
+        };
+        let c = unattended_checks(&f);
+        assert_eq!(level(&c, "desktop"), Some(Level::Fail));
+        assert_eq!(level(&c, "auto-login"), Some(Level::Warn));
+        assert_eq!(level(&c, "crash"), Some(Level::Warn));
+        let crash = c.iter().find(|x| x.name == "crash").unwrap();
+        assert!(
+            crash.detail.contains("2026-12-09 12:25 UTC"),
+            "{}",
+            crash.detail
+        );
+        assert_eq!(exit_code(&c), 1);
+    }
+
+    #[test]
+    fn a_logged_in_system_service_with_auto_login_is_clean() {
         let f = MacFacts {
             system_mode: true,
             available_keep_awake: Some(KeepAwakeState::Held),
             ac_sleep_minutes: Some(10),
-            autologout_seconds: Some(3600),
+            autologin: true,
             autorestart: Some(true),
             filevault_on: Some(false),
             ..Default::default()
         };
         let c = unattended_checks(&f);
         assert!(c.iter().all(|x| x.level == Level::Ok), "{c:?}");
-        assert_eq!(
-            level(&c, "auto-login"),
-            None,
-            "a system service needs no login"
-        );
+    }
+
+    #[test]
+    fn a_system_service_still_needs_auto_login_and_no_auto_logout() {
+        let f = MacFacts {
+            system_mode: true,
+            available_keep_awake: Some(KeepAwakeState::Held),
+            autologout_seconds: Some(3600),
+            autorestart: Some(true),
+            filevault_on: Some(false),
+            ..Default::default()
+        };
+        let c = unattended_checks(&f);
+        assert_eq!(level(&c, "auto-login"), Some(Level::Warn));
+        assert_eq!(level(&c, "auto-logout"), Some(Level::Fail));
     }
 
     #[test]
@@ -2824,15 +3001,38 @@ mod unattended_doctor_tests {
         let c = unattended_checks(&f);
         assert_eq!(level(&c, "service"), Some(Level::Fail));
         assert_eq!(level(&c, "filevault"), Some(Level::Warn));
+        let login = c.iter().find(|x| x.name == "auto-login").unwrap();
+        assert!(login.detail.contains("FileVault"), "{}", login.detail);
         assert_eq!(level(&c, "power-cut"), None, "laptops have no such setting");
     }
 
     #[test]
     fn a_mac_without_a_node_gets_only_the_install_advice() {
-        let c = unattended_checks(&MacFacts::default());
+        let c = unattended_checks(&MacFacts {
+            nobody_logged_in: true,
+            ..MacFacts::default()
+        });
         assert_eq!(level(&c, "service"), Some(Level::Warn));
-        assert_eq!(level(&c, "sleep"), None);
-        assert_eq!(level(&c, "auto-login"), None);
+        assert_eq!(c.len(), 1, "{c:?}");
+    }
+
+    #[test]
+    fn unreadable_crash_reports_are_named_not_hidden() {
+        let f = MacFacts {
+            system_mode: true,
+            autologin: true,
+            crash_reports_readable: false,
+            ..Default::default()
+        };
+        let c = unattended_checks(&f);
+        let crash = c.iter().find(|x| x.name == "crash").expect("a crash line");
+        assert_eq!(crash.level, Level::Ok);
+        assert!(crash.detail.contains("cannot read"), "{}", crash.detail);
+        let readable = unattended_checks(&MacFacts {
+            crash_reports_readable: true,
+            ..f
+        });
+        assert!(readable.iter().all(|x| x.name != "crash"));
     }
 
     #[test]
@@ -3263,6 +3463,8 @@ mod helper_unit_tests {
             available_keep_awake: None,
             locally_paused: false,
             dashboard_paused: false,
+            browser_unavailable: None,
+            last_self_test: None,
             jobs_completed: 0,
             jobs_failed: 0,
             jobs_canceled: 0,
@@ -3315,6 +3517,83 @@ mod daemon_status_tests {
         assert!(availability_line(false, false).starts_with("yes"));
         assert!(availability_line(true, false).contains("decent available on"));
         assert!(availability_line(false, true).contains("dashboard"));
+    }
+
+    #[test]
+    fn availability_text_names_chrome_but_switches_win() {
+        let checking = supervisor_core::browser_health::CHECKING_REASON;
+        assert!(availability_text(false, false, None, false).starts_with("yes"));
+        assert!(availability_text(false, false, Some(checking), false).contains("checking"));
+        let logged_out = availability_text(false, false, Some("x"), true);
+        assert!(logged_out.contains("nobody is logged in"), "{logged_out}");
+        let blocked = availability_text(
+            false,
+            false,
+            Some("Failed to launch the browser process!"),
+            false,
+        );
+        assert!(blocked.starts_with("no"), "{blocked}");
+        assert!(blocked.contains("Chrome can't start"), "{blocked}");
+        assert!(blocked.contains("Logging in"), "{blocked}");
+        // A switch the operator turned off is the first thing to undo.
+        assert!(availability_text(true, false, Some("x"), true).contains("decent available on"));
+    }
+
+    #[test]
+    fn doctor_fails_while_chrome_cannot_start() {
+        let base = DaemonSnapshot {
+            connection: "Registered".into(),
+            current_job: None,
+            keep_awake: None,
+            available_keep_awake: None,
+            locally_paused: false,
+            dashboard_paused: false,
+            browser_unavailable: None,
+            last_self_test: None,
+            jobs_completed: 0,
+            jobs_failed: 0,
+            jobs_canceled: 0,
+            auto_upgrade_enabled: false,
+            update_available: None,
+            supervisor_version: None,
+            updated_at_ms: 0,
+        };
+        assert_eq!(chrome_check(None).level, Level::Ok);
+        assert_eq!(chrome_check(Some(&base)).level, Level::Ok);
+        let blocked = DaemonSnapshot {
+            browser_unavailable: Some("Chrome exited without opening a page".into()),
+            ..base
+        };
+        let check = chrome_check(Some(&blocked));
+        assert_eq!(check.level, Level::Fail);
+        assert!(
+            check.detail.contains("Chrome can't start"),
+            "{}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn snapshot_round_trips_the_chrome_reason() {
+        let dir = std::env::temp_dir().join(format!("decent-snap-chrome-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("daemon-status");
+        std::fs::write(
+            &path,
+            "connection=Registered\nbrowser_unavailable=Chrome exited without opening a page\nupdated_at_ms=1\n",
+        )
+        .unwrap();
+        let snap = read_daemon_snapshot_from(&path).unwrap();
+        assert_eq!(
+            snap.browser_unavailable.as_deref(),
+            Some("Chrome exited without opening a page")
+        );
+        std::fs::write(&path, "connection=Registered\nupdated_at_ms=1\n").unwrap();
+        assert!(read_daemon_snapshot_from(&path)
+            .unwrap()
+            .browser_unavailable
+            .is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

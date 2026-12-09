@@ -152,8 +152,9 @@ fn make_register() -> RegisterMessage {
         // allow_real_jobs meant any node with the switch on advertised itself as
         // GPU-capable, so dispatch would send it work it could not render.
         capabilities: detect_capabilities(),
-        // The app does not track sleep; the CLI node reports it.
+        // The app does not track sleep or crashes; the CLI node reports them.
         last_offline_reason: None,
+        restarted_after_crash_at: None,
     }
 }
 

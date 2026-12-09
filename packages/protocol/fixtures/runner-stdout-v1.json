@@ -93,6 +93,62 @@
 				"outputKey": "renders/job-render-1/attempt-3/out.mp4",
 				"sizeInBytes": 0
 			}
+		},
+		{
+			"name": "error with kind browser-launch (0.3.0)",
+			"wire": {
+				"type": "error",
+				"message": "Chrome could not be started on this machine: Failed to launch the browser process!",
+				"kind": "browser-launch"
+			}
+		},
+		{
+			"name": "selfTest passed (0.3.0)",
+			"wire": {
+				"type": "selfTest",
+				"ok": true,
+				"wallMs": 1180,
+				"webgpu": true
+			}
+		},
+		{
+			"name": "selfTest passed, webgpu unknown",
+			"wire": {
+				"type": "selfTest",
+				"ok": true,
+				"wallMs": 950,
+				"webgpu": null
+			}
+		},
+		{
+			"name": "selfTest failed: Chrome did not start",
+			"wire": {
+				"type": "selfTest",
+				"ok": false,
+				"kind": "browser-launch",
+				"message": "Chrome could not be started on this machine: Failed to launch the browser process!",
+				"wallMs": 8000
+			}
+		},
+		{
+			"name": "selfTest failed: render",
+			"wire": {
+				"type": "selfTest",
+				"ok": false,
+				"kind": "render",
+				"message": "still render produced a zero-byte output file",
+				"wallMs": 2100
+			}
+		},
+		{
+			"name": "selfTest failed: no self-test project",
+			"wire": {
+				"type": "selfTest",
+				"ok": false,
+				"kind": "missing",
+				"message": "this runner package has no self-test project",
+				"wallMs": 0
+			}
 		}
 	],
 	"reject": [
@@ -198,6 +254,58 @@
 				"sizeInBytes": 1
 			},
 			"reason": "an empty key cannot be compared with the assignment's output_key, so it can never satisfy the binding."
+		},
+		{
+			"name": "error with an unknown kind",
+			"wire": {
+				"type": "error",
+				"message": "x",
+				"kind": "disk-full"
+			}
+		},
+		{
+			"name": "selfTest passed without webgpu",
+			"wire": {
+				"type": "selfTest",
+				"ok": true,
+				"wallMs": 10
+			}
+		},
+		{
+			"name": "selfTest failed without kind",
+			"wire": {
+				"type": "selfTest",
+				"ok": false,
+				"message": "x",
+				"wallMs": 10
+			}
+		},
+		{
+			"name": "selfTest failed with an unknown kind",
+			"wire": {
+				"type": "selfTest",
+				"ok": false,
+				"kind": "gpu",
+				"message": "x",
+				"wallMs": 10
+			}
+		},
+		{
+			"name": "selfTest with negative wallMs",
+			"wire": {
+				"type": "selfTest",
+				"ok": true,
+				"wallMs": -1,
+				"webgpu": false
+			}
+		},
+		{
+			"name": "error with kind null",
+			"wire": {
+				"type": "error",
+				"message": "x",
+				"kind": null
+			}
 		}
 	]
 }

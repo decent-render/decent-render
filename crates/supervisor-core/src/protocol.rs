@@ -137,6 +137,31 @@ pub struct RegisterMessage {
     /// bump.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_offline_reason: Option<OfflineReason>,
+    /// When the Mac came back from a crash (macOS kernel panic) before this
+    /// node started: its boot time, unix ms (2026-12-09). Read from macOS's
+    /// own panic reports. A new field, not a new `OfflineReason` value, so
+    /// dispatches with the closed enum keep accepting the register.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "positive_millis"
+    )]
+    pub restarted_after_crash_at: Option<u64>,
+}
+
+/// The largest time a JavaScript `Date` can hold (ms); dispatch stores it as one.
+pub const MAX_DATE_MILLIS: u64 = 8_640_000_000_000_000;
+
+/// `restartedAfterCrashAt`: present means a positive integer (zod: int,
+/// positive); absent = None (via `default`).
+fn positive_millis<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    let v = u64::deserialize(d)?;
+    if v == 0 || v > MAX_DATE_MILLIS {
+        return Err(serde::de::Error::custom(
+            "restartedAfterCrashAt must be a positive time no later than 8.64e15 ms",
+        ));
+    }
+    Ok(Some(v))
 }
 
 /// `register.lastOfflineReason`. Closed set; an unknown value is a parse
@@ -158,6 +183,35 @@ pub struct HeartbeatMessage {
     /// it on `ping.available`; the node takes jobs only when both are on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub available: Option<bool>,
+    /// Why the node takes no jobs right now (2026-12-09), sent with
+    /// `available: false` when the node knows. Closed set.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_not_ready_reason"
+    )]
+    pub not_ready_reason: Option<NotReadyReason>,
+}
+
+/// `heartbeat.notReadyReason`. Closed set; an unknown value (or null) is a
+/// parse error on both sides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NotReadyReason {
+    /// The operator's local switch is off.
+    PausedHere,
+    /// Nobody is logged in to the Mac's desktop, so Chrome cannot start.
+    NobodyLoggedIn,
+    /// Chrome failed to start for another reason.
+    ChromeCannotStart,
+    /// The node is running its render self-test.
+    Checking,
+}
+
+fn present_not_ready_reason<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<NotReadyReason>, D::Error> {
+    NotReadyReason::deserialize(d).map(Some)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -739,6 +793,7 @@ mod tests {
                 tenant: "driffs".into(),
                 current_job_count: 0,
                 available: None,
+                not_ready_reason: None,
             })
         );
     }
