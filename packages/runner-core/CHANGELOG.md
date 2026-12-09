@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 — 2026-12-09
 
 - **Upload only to public hosts**: the output upload link may now come from a
   tenant (the farm's "caller names where the file lands"). Before the PUT the
@@ -9,6 +9,8 @@
   operator's Mac at its own home or office network. Errors never contain the
   link. `DECENT_RENDER_ALLOW_LOCAL_UPLOAD=1` lifts the rule for tests and
   local stacks that upload to 127.0.0.1.
+
+## 0.2.0 and earlier
 
 - **R2 legacy cut (0.2.0)**: `jobAssign.codec` arrives as `Codec | undefined`
   (protocol 0.2.0 made it optional so still jobs omit it). The video branch

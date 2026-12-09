@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.6.0 — unreleased
+## 0.6.0 — 2026-12-09
 
 - **Output destination** (2026-12-08): the caller names where the finished
   file lands; the farm stores no video. `enqueueRenderRequestSchema` gains an
