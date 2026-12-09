@@ -109,6 +109,7 @@ fn test_register() -> RegisterMessage {
             arch: None,
         },
         last_offline_reason: None,
+        restarted_after_crash_at: None,
     }
 }
 
@@ -2214,6 +2215,15 @@ async fn a_node_whose_chrome_cannot_start_refuses_jobs_and_says_unavailable() {
         heartbeats.iter().all(|h| h["available"] == false),
         "{heartbeats:?}"
     );
+    // And why (2026-12-09): Chrome, or nobody logged in if the test Mac
+    // happens to sit at the login window.
+    assert!(
+        heartbeats
+            .iter()
+            .all(|h| h["notReadyReason"] == "chrome-cannot-start"
+                || h["notReadyReason"] == "nobody-logged-in"),
+        "{heartbeats:?}"
+    );
 }
 
 /// The local switch (TUI `p`, `decent available off`) travels on every
@@ -2247,6 +2257,12 @@ async fn heartbeats_carry_the_local_switch() {
     assert!(!heartbeats.is_empty());
     assert!(
         heartbeats.iter().all(|h| h["available"] == false),
+        "{heartbeats:?}"
+    );
+    assert!(
+        heartbeats
+            .iter()
+            .all(|h| h["notReadyReason"] == "paused-here"),
         "{heartbeats:?}"
     );
 }

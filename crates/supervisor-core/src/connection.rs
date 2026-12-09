@@ -1083,6 +1083,8 @@ async fn run_session(
                     available: Some(
                         !obs.locally_paused() && !crate::browser_health::is_blocked(),
                     ),
+                    // And why, so the Macs page can say it (2026-12-09).
+                    not_ready_reason: crate::browser_health::not_ready_reason(obs.locally_paused()),
                 });
                 if sink.send(Message::Text(send(msg))).await.is_err() {
                     // PACKET 5: the socket died with a job still in flight —

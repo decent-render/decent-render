@@ -186,6 +186,24 @@ pub fn last_self_test() -> Option<String> {
     with_state(|s| s.last_self_test.clone())
 }
 
+/// Why this node takes no jobs right now, for the heartbeat (`None` = it
+/// takes jobs, as far as the node knows; the dashboard switch is dispatch's
+/// own state).
+pub fn not_ready_reason(locally_paused: bool) -> Option<crate::protocol::NotReadyReason> {
+    use crate::protocol::NotReadyReason;
+    if locally_paused {
+        return Some(NotReadyReason::PausedHere);
+    }
+    let reason = blocked_reason()?;
+    Some(if reason == CHECKING_REASON {
+        NotReadyReason::Checking
+    } else if crate::mac_session::nobody_logged_in() {
+        NotReadyReason::NobodyLoggedIn
+    } else {
+        NotReadyReason::ChromeCannotStart
+    })
+}
+
 /// Clear the block.
 pub fn clear() {
     with_state(|s| s.blocked = None);
@@ -228,30 +246,9 @@ pub fn finish_check(outcome: &SelfTestOutcome, now: Instant, at: SystemTime) {
     });
 }
 
-/// `2026-12-09 14:03 UTC` for a time (civil-from-days, no date library).
-fn utc_minute(at: SystemTime) -> String {
-    let secs = at
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let days = (secs / 86_400) as i64;
-    let (hour, minute) = ((secs % 86_400) / 3600, (secs % 3600) / 60);
-    // Howard Hinnant's civil_from_days.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
-}
-
 /// One plain line about a self-test, with its time.
 fn summarize(outcome: &SelfTestOutcome, at: SystemTime) -> String {
-    let when = utc_minute(at);
+    let when = crate::mac_session::utc_minute(at);
     match outcome {
         SelfTestOutcome::Passed { wall_ms, webgpu } => format!(
             "passed in {:.1} s, WebGPU {} (at {when})",
@@ -353,16 +350,6 @@ mod tests {
             kind: SelfTestFailureKind::BrowserLaunch,
             message: message.to_string(),
         }
-    }
-
-    #[test]
-    fn utc_minute_formats_known_instants() {
-        let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
-        assert_eq!(utc_minute(at(0)), "1970-01-01 00:00 UTC");
-        // 2026-12-09 12:37:05 UTC (the caller-storage test render).
-        assert_eq!(utc_minute(at(1_796_819_825)), "2026-12-09 12:37 UTC");
-        // A leap day.
-        assert_eq!(utc_minute(at(1_709_208_000)), "2024-02-29 12:00 UTC");
     }
 
     #[test]

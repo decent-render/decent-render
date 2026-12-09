@@ -33,6 +33,26 @@ The format follows Keep a Changelog and semantic versioning.
     runs once when the node starts, before its first job. `decent status`
     and `doctor` show the last result (time, duration, WebGPU yes/no).
   - Older runner packages cannot self-test; the node then behaves as before.
+- **The farm learns why a Mac takes no jobs, and about crashes.** The
+  heartbeat carries an optional `notReadyReason` (`paused-here`,
+  `nobody-logged-in`, `chrome-cannot-start`, `checking`) whenever it says
+  `available: false`, and the register carries `restartedAfterCrashAt` when
+  this boot followed a macOS kernel panic (read from the Mac's own panic
+  reports in `/Library/Logs/DiagnosticReports`). Both are new optional
+  fields: older dispatches ignore them.
+- **`decent status` names a logged-out Mac**: "nobody is logged in to this
+  Mac's desktop, so Chrome can't start…".
+
+### Changed
+
+- **`decent doctor` no longer says a system service needs no login.** The
+  service stays connected without one, but Chrome cannot start without a
+  logged-in desktop (Mac-min-1, 2026-12-09). New `desktop` check (FAIL while
+  nobody is logged in); `auto-login` is now checked in system mode too (WARN
+  when off, naming FileVault when that blocks it); `auto-logout` is a FAIL in
+  both modes; the `filevault` line says it also rules out automatic login;
+  new `crash` line when this Mac restarted after a kernel panic, with the
+  UTC time and where the report is.
   - No protocol change and no farm change: dispatch already requeues a
     refused job, including one that had started.
 

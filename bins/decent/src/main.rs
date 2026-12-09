@@ -238,11 +238,14 @@ pub(crate) fn availability_text(
     locally_paused: bool,
     dashboard_paused: bool,
     browser_unavailable: Option<&str>,
+    nobody_logged_in: bool,
 ) -> String {
     match browser_unavailable {
         Some(reason) if !locally_paused && !dashboard_paused => {
             if reason == supervisor_core::browser_health::CHECKING_REASON {
-                "checking that Chrome starts (a few seconds)".to_string()
+                "checking that this Mac can render (a few seconds)".to_string()
+            } else if nobody_logged_in {
+                "no — nobody is logged in to this Mac's desktop, so Chrome can't start and it takes no jobs. Log in (for restarts: turn on automatic login); the node checks again by itself".to_string()
             } else {
                 format!(
                     "no — {} (last check: {reason})",
@@ -1175,6 +1178,9 @@ fn build_register(token: &str) -> RegisterMessage {
         // GPU-capable, so dispatch would send it work it could not render.
         capabilities: detect_capabilities(),
         last_offline_reason: None,
+        // A crash before this start (macOS panic report newer than the
+        // boot), so the Macs page can say "restarted after a crash".
+        restarted_after_crash_at: supervisor_core::mac_session::restarted_after_crash_at(),
     }
 }
 
@@ -1659,7 +1665,8 @@ async fn main() -> anyhow::Result<()> {
                         availability_text(
                             s.locally_paused,
                             s.dashboard_paused,
-                            s.browser_unavailable.as_deref()
+                            s.browser_unavailable.as_deref(),
+                            supervisor_core::mac_session::nobody_logged_in()
                         )
                     );
                     if let Some(test) = &s.last_self_test {
@@ -1817,7 +1824,8 @@ async fn main() -> anyhow::Result<()> {
                 availability_text(
                     is_locally_paused(&dir),
                     dashboard_paused,
-                    snap.as_ref().and_then(|s| s.browser_unavailable.as_deref())
+                    snap.as_ref().and_then(|s| s.browser_unavailable.as_deref()),
+                    supervisor_core::mac_session::nobody_logged_in()
                 )
             );
             if snap.is_none() {
@@ -2667,6 +2675,10 @@ struct MacFacts {
     autorestart: Option<bool>,
     /// FileVault on. None = unknown.
     filevault_on: Option<bool>,
+    /// Nobody is logged in to the desktop right now (Chrome cannot start).
+    nobody_logged_in: bool,
+    /// This boot followed a crash (macOS panic report), unix ms.
+    restarted_after_crash_at: Option<u64>,
 }
 
 #[cfg(target_os = "macos")]
@@ -2724,6 +2736,8 @@ impl MacFacts {
             autologin,
             autorestart: pmset_value(&current, "autorestart").map(|v| v != 0),
             filevault_on: filevault,
+            nobody_logged_in: supervisor_core::mac_session::nobody_logged_in(),
+            restarted_after_crash_at: supervisor_core::mac_session::restarted_after_crash_at(),
         }
     }
 }
@@ -2747,12 +2761,18 @@ fn pmset_ac_value(custom: &str, key: &str) -> Option<u32> {
 
 #[cfg(any(target_os = "macos", test))]
 fn unattended_checks(f: &MacFacts) -> Vec<Check> {
+    // 2026-12-09: a system service stays CONNECTED without a login, but
+    // Chrome cannot start without a logged-in desktop (Mac-min-1 after a
+    // crash). So a render Mac needs someone logged in at all times: these
+    // checks say so instead of the earlier "a system service needs no login".
     let mut out = Vec::new();
     let check = |name, level, detail: &str| Check {
         name,
         level,
         detail: detail.to_string(),
     };
+    const AUTO_LOGIN_FIX: &str =
+        "System Settings > Users & Groups > Automatically log in as (needs FileVault off)";
     // Service mode.
     out.push(match (f.system_mode, f.agent_installed) {
         (true, true) => check(
@@ -2763,7 +2783,7 @@ fn unattended_checks(f: &MacFacts) -> Vec<Check> {
         (true, false) => check(
             "service",
             Level::Ok,
-            "system service: starts at boot and keeps running without a login",
+            "system service: starts at boot and stays connected without a login (rendering also needs a logged-in desktop, see desktop and auto-login)",
         ),
         (false, true) => check(
             "service",
@@ -2773,9 +2793,11 @@ fn unattended_checks(f: &MacFacts) -> Vec<Check> {
         (false, false) => check("service", Level::Warn, "not installed. Fix: decent install --system"),
     });
     let installed = f.system_mode || f.agent_installed;
-    // Sleep (only meaningful once a node is installed).
-    if installed {
-        out.push(match (f.available_keep_awake, f.ac_sleep_minutes) {
+    if !installed {
+        return out;
+    }
+    // Sleep.
+    out.push(match (f.available_keep_awake, f.ac_sleep_minutes) {
         (Some(KeepAwakeState::Held), _) => check(
             "sleep",
             Level::Ok,
@@ -2793,31 +2815,35 @@ fn unattended_checks(f: &MacFacts) -> Vec<Check> {
             "this Mac may sleep right now: the node is not running or not connected, so it holds no keep-awake. Fix: decent resume, then decent status",
         ),
     });
-    }
-    // Automatic logout.
-    let logout = f.autologout_seconds.filter(|s| *s > 0);
-    if let Some(secs) = logout {
-        let mins = secs / 60;
-        out.push(if f.system_mode {
-            check(
-                "auto-logout",
-                Level::Ok,
-                &format!("on ({mins} min), but the system service does not need a login"),
-            )
-        } else {
-            check(
-                "auto-logout",
-                Level::Fail,
-                &format!("macOS logs you out after {mins} min of inactivity, which stops the node. Fix: decent install --system (or System Settings > Privacy & Security > Advanced)"),
-            )
-        });
-    }
-    // Automatic login matters only for the agent.
-    if f.agent_installed && !f.system_mode && !f.autologin {
+    // Someone logged in right now.
+    out.push(if f.nobody_logged_in {
+        check(
+            "desktop",
+            Level::Fail,
+            &format!("nobody is logged in to this Mac's desktop, so Chrome can't start and the node takes no jobs. Fix: log in; for restarts: {AUTO_LOGIN_FIX}"),
+        )
+    } else {
+        check("desktop", Level::Ok, "someone is logged in, so Chrome can start")
+    });
+    // Automatic login: needed in both modes for rendering after a restart.
+    if !f.autologin {
         out.push(check(
             "auto-login",
             Level::Warn,
-            "after a restart the node waits until someone logs in. Fix: decent install --system",
+            &if f.filevault_on == Some(true) {
+                "after a restart nobody is logged in, so Chrome can't start until someone logs in by hand; automatic login is not possible while FileVault is on (see filevault)".to_string()
+            } else {
+                format!("after a restart nobody is logged in, so Chrome can't start until someone logs in. Fix: {AUTO_LOGIN_FIX}")
+            },
+        ));
+    }
+    // Automatic logout takes the desktop away in both modes.
+    if let Some(secs) = f.autologout_seconds.filter(|s| *s > 0) {
+        let mins = secs / 60;
+        out.push(check(
+            "auto-logout",
+            Level::Fail,
+            &format!("macOS logs you out after {mins} min of inactivity; without a logged-in desktop Chrome can't start, so the node takes no jobs. Fix: System Settings > Privacy & Security > Advanced > Log out automatically after inactivity: off"),
         ));
     }
     // Power cut.
@@ -2833,7 +2859,21 @@ fn unattended_checks(f: &MacFacts) -> Vec<Check> {
         out.push(check(
             "filevault",
             Level::Warn,
-            "after a restart this Mac waits at the FileVault password screen, and the node does not start until someone types it. For a dedicated node: System Settings > Privacy & Security > FileVault",
+            "after a restart this Mac waits at the FileVault password screen, and automatic login is not possible while FileVault is on. For a dedicated render Mac: System Settings > Privacy & Security > FileVault: off",
+        ));
+    }
+    // A crash before this boot.
+    if let Some(at) = f.restarted_after_crash_at {
+        let when = supervisor_core::mac_session::utc_minute(
+            std::time::UNIX_EPOCH + std::time::Duration::from_millis(at),
+        );
+        out.push(check(
+            "crash",
+            Level::Warn,
+            &format!(
+                "this Mac restarted after a crash (kernel panic) at {when}. The report is in {}",
+                supervisor_core::mac_session::DIAGNOSTIC_REPORTS
+            ),
         ));
     }
     out
@@ -2879,24 +2919,60 @@ mod unattended_doctor_tests {
             || x.detail.contains("decent")));
     }
 
+    /// Mac-min-1 on 2026-12-09: system service, crashed, restarted, nobody
+    /// logged in. Doctor must say it cannot render and why.
     #[test]
-    fn a_system_service_that_keeps_the_mac_awake_is_clean() {
+    fn the_logged_out_crash_restart_is_caught() {
+        let f = MacFacts {
+            system_mode: true,
+            available_keep_awake: Some(KeepAwakeState::Held),
+            autorestart: Some(true),
+            filevault_on: Some(false),
+            nobody_logged_in: true,
+            restarted_after_crash_at: Some(1_796_819_100_000),
+            ..Default::default()
+        };
+        let c = unattended_checks(&f);
+        assert_eq!(level(&c, "desktop"), Some(Level::Fail));
+        assert_eq!(level(&c, "auto-login"), Some(Level::Warn));
+        assert_eq!(level(&c, "crash"), Some(Level::Warn));
+        let crash = c.iter().find(|x| x.name == "crash").unwrap();
+        assert!(
+            crash.detail.contains("2026-12-09 12:25 UTC"),
+            "{}",
+            crash.detail
+        );
+        assert_eq!(exit_code(&c), 1);
+    }
+
+    #[test]
+    fn a_logged_in_system_service_with_auto_login_is_clean() {
         let f = MacFacts {
             system_mode: true,
             available_keep_awake: Some(KeepAwakeState::Held),
             ac_sleep_minutes: Some(10),
-            autologout_seconds: Some(3600),
+            autologin: true,
             autorestart: Some(true),
             filevault_on: Some(false),
             ..Default::default()
         };
         let c = unattended_checks(&f);
         assert!(c.iter().all(|x| x.level == Level::Ok), "{c:?}");
-        assert_eq!(
-            level(&c, "auto-login"),
-            None,
-            "a system service needs no login"
-        );
+    }
+
+    #[test]
+    fn a_system_service_still_needs_auto_login_and_no_auto_logout() {
+        let f = MacFacts {
+            system_mode: true,
+            available_keep_awake: Some(KeepAwakeState::Held),
+            autologout_seconds: Some(3600),
+            autorestart: Some(true),
+            filevault_on: Some(false),
+            ..Default::default()
+        };
+        let c = unattended_checks(&f);
+        assert_eq!(level(&c, "auto-login"), Some(Level::Warn));
+        assert_eq!(level(&c, "auto-logout"), Some(Level::Fail));
     }
 
     #[test]
@@ -2911,15 +2987,19 @@ mod unattended_doctor_tests {
         let c = unattended_checks(&f);
         assert_eq!(level(&c, "service"), Some(Level::Fail));
         assert_eq!(level(&c, "filevault"), Some(Level::Warn));
+        let login = c.iter().find(|x| x.name == "auto-login").unwrap();
+        assert!(login.detail.contains("FileVault"), "{}", login.detail);
         assert_eq!(level(&c, "power-cut"), None, "laptops have no such setting");
     }
 
     #[test]
     fn a_mac_without_a_node_gets_only_the_install_advice() {
-        let c = unattended_checks(&MacFacts::default());
+        let c = unattended_checks(&MacFacts {
+            nobody_logged_in: true,
+            ..MacFacts::default()
+        });
         assert_eq!(level(&c, "service"), Some(Level::Warn));
-        assert_eq!(level(&c, "sleep"), None);
-        assert_eq!(level(&c, "auto-login"), None);
+        assert_eq!(c.len(), 1, "{c:?}");
     }
 
     #[test]
@@ -3409,15 +3489,21 @@ mod daemon_status_tests {
     #[test]
     fn availability_text_names_chrome_but_switches_win() {
         let checking = supervisor_core::browser_health::CHECKING_REASON;
-        assert!(availability_text(false, false, None).starts_with("yes"));
-        assert!(availability_text(false, false, Some(checking)).contains("checking"));
-        let blocked =
-            availability_text(false, false, Some("Failed to launch the browser process!"));
+        assert!(availability_text(false, false, None, false).starts_with("yes"));
+        assert!(availability_text(false, false, Some(checking), false).contains("checking"));
+        let logged_out = availability_text(false, false, Some("x"), true);
+        assert!(logged_out.contains("nobody is logged in"), "{logged_out}");
+        let blocked = availability_text(
+            false,
+            false,
+            Some("Failed to launch the browser process!"),
+            false,
+        );
         assert!(blocked.starts_with("no"), "{blocked}");
         assert!(blocked.contains("Chrome can't start"), "{blocked}");
         assert!(blocked.contains("Logging in"), "{blocked}");
         // A switch the operator turned off is the first thing to undo.
-        assert!(availability_text(true, false, Some("x")).contains("decent available on"));
+        assert!(availability_text(true, false, Some("x"), true).contains("decent available on"));
     }
 
     #[test]

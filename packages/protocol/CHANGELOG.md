@@ -6,6 +6,15 @@ itself is governed by `fixtures/v2.json` (the shared Rust⇄TS contract).
 
 ## [Unreleased]
 
+- **Why a node takes no jobs, and crash restarts (2026-12-09)** — two
+  OPTIONAL fields, no `PROTOCOL_VERSION` change: `heartbeat.notReadyReason`
+  (closed set `paused-here` | `nobody-logged-in` | `chrome-cannot-start` |
+  `checking`, sent with `available: false`) and `register.restartedAfterCrashAt`
+  (unix ms, positive integer: the boot time after a macOS kernel panic). A
+  new field rather than a new `lastOfflineReason` value, so dispatches pinned
+  to the closed enum keep accepting the register. Shared fixtures add the
+  cases and rejects (unknown reason, null reason, 0 and a string time).
+
 - **Runner stdout fixtures (runner-core 0.3.0)**: `fixtures/runner-stdout-v1.json`
   gains accept and reject cases for `error.kind: "browser-launch"` and the
   new `selfTest` event. Fixtures only; the wire protocol (`PROTOCOL_VERSION`

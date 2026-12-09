@@ -68,6 +68,15 @@ export const RegisterMessageSchema = z.object({
 	 * Mac was asleep). Optional; older nodes omit it. Rust: OfflineReason.
 	 */
 	lastOfflineReason: z.enum(['sleep']).optional(),
+	/**
+	 * When the Mac came back from a crash (macOS kernel panic) before this
+	 * node started: the boot time, unix ms. Read from macOS's own panic
+	 * reports. Optional; absent = no crash known (and on older nodes).
+	 * A NEW field rather than a new `lastOfflineReason` value, so older
+	 * dispatches (closed enum) keep accepting the register. Rust:
+	 * RegisterMessage.restarted_after_crash_at.
+	 */
+	restartedAfterCrashAt: z.number().int().positive().optional(),
 });
 export type RegisterMessage = z.infer<typeof RegisterMessageSchema>;
 
@@ -80,6 +89,15 @@ export const HeartbeatMessageSchema = z.object({
 	 * node: do not assign. Absent = available (older nodes).
 	 */
 	available: z.boolean().optional(),
+	/**
+	 * Why the node takes no jobs right now, when `available` is false and the
+	 * node knows: `paused-here` (the operator's switch), `nobody-logged-in`
+	 * (no one is logged in to the Mac's desktop, so Chrome cannot start),
+	 * `chrome-cannot-start` (Chrome failed for another reason), `checking`
+	 * (the node is running its render self-test). Optional; closed set.
+	 * Rust: NotReadyReason.
+	 */
+	notReadyReason: z.enum(['paused-here', 'nobody-logged-in', 'chrome-cannot-start', 'checking']).optional(),
 });
 
 export const JobAcceptedMessageSchema = z.object({

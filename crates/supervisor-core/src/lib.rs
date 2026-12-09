@@ -23,6 +23,7 @@ pub mod capabilities;
 pub mod connection;
 pub mod dispatch_url;
 pub mod keepawake;
+pub mod mac_session;
 pub mod protocol;
 pub mod purge;
 pub mod runner;

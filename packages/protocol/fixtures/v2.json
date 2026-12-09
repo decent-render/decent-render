@@ -342,6 +342,69 @@
         "tenant": "driffs",
         "available": false
       }
+    },
+    {
+      "name": "register (after a crash: restartedAfterCrashAt)",
+      "direction": "worker",
+      "wire": {
+        "type": "register",
+        "tenant": "driffs",
+        "protocolVersion": 2,
+        "operator": null,
+        "platform": "company",
+        "chip": "Apple M4 Max (darwin)",
+        "ramGb": 64,
+        "supervisorVersion": "rust-0.0.16",
+        "payloadVersion": "none",
+        "capabilities": {
+          "gpu": true
+        },
+        "restartedAfterCrashAt": 1796817900000
+      }
+    },
+    {
+      "name": "heartbeat (not ready: paused-here)",
+      "direction": "worker",
+      "wire": {
+        "type": "heartbeat",
+        "tenant": "driffs",
+        "currentJobCount": 0,
+        "available": false,
+        "notReadyReason": "paused-here"
+      }
+    },
+    {
+      "name": "heartbeat (not ready: nobody-logged-in)",
+      "direction": "worker",
+      "wire": {
+        "type": "heartbeat",
+        "tenant": "driffs",
+        "currentJobCount": 0,
+        "available": false,
+        "notReadyReason": "nobody-logged-in"
+      }
+    },
+    {
+      "name": "heartbeat (not ready: chrome-cannot-start)",
+      "direction": "worker",
+      "wire": {
+        "type": "heartbeat",
+        "tenant": "driffs",
+        "currentJobCount": 0,
+        "available": false,
+        "notReadyReason": "chrome-cannot-start"
+      }
+    },
+    {
+      "name": "heartbeat (not ready: checking)",
+      "direction": "worker",
+      "wire": {
+        "type": "heartbeat",
+        "tenant": "driffs",
+        "currentJobCount": 0,
+        "available": false,
+        "notReadyReason": "checking"
+      }
     }
   ],
   "reject": [
@@ -572,9 +635,9 @@
             "DRIFFS_COMPONENT_DELIVERY": 42
           }
         }
-        }
-      },
-      {
+      }
+    },
+    {
       "name": "register with an unknown lastOfflineReason",
       "direction": "worker",
       "reason": "lastOfflineReason is a closed set (sleep); an unknown reason must not parse.",
@@ -602,6 +665,68 @@
         "type": "ping",
         "tenant": "driffs",
         "available": "no"
+      }
+    },
+    {
+      "name": "register with restartedAfterCrashAt 0",
+      "direction": "worker",
+      "reason": "lastOfflineReason is a closed set (sleep); an unknown reason must not parse.",
+      "wire": {
+        "type": "register",
+        "tenant": "driffs",
+        "protocolVersion": 2,
+        "operator": null,
+        "platform": "company",
+        "chip": "Apple M4 Max (darwin)",
+        "ramGb": 64,
+        "supervisorVersion": "rust-0.0.14",
+        "payloadVersion": "none",
+        "capabilities": {
+          "gpu": true
+        },
+        "restartedAfterCrashAt": 0
+      }
+    },
+    {
+      "name": "register with a non-integer restartedAfterCrashAt",
+      "direction": "worker",
+      "reason": "lastOfflineReason is a closed set (sleep); an unknown reason must not parse.",
+      "wire": {
+        "type": "register",
+        "tenant": "driffs",
+        "protocolVersion": 2,
+        "operator": null,
+        "platform": "company",
+        "chip": "Apple M4 Max (darwin)",
+        "ramGb": 64,
+        "supervisorVersion": "rust-0.0.14",
+        "payloadVersion": "none",
+        "capabilities": {
+          "gpu": true
+        },
+        "restartedAfterCrashAt": "yesterday"
+      }
+    },
+    {
+      "name": "heartbeat with an unknown notReadyReason",
+      "direction": "worker",
+      "wire": {
+        "type": "heartbeat",
+        "tenant": "driffs",
+        "currentJobCount": 0,
+        "available": false,
+        "notReadyReason": "tired"
+      }
+    },
+    {
+      "name": "heartbeat with notReadyReason null",
+      "direction": "worker",
+      "wire": {
+        "type": "heartbeat",
+        "tenant": "driffs",
+        "currentJobCount": 0,
+        "available": false,
+        "notReadyReason": null
       }
     }
   ]
