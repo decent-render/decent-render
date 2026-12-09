@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type {MinimalComposition, RendererApi} from './renderer-api.js';
 import {verifyRenderedOutput, verifyStillOutput} from './verify-output.js';
+import {assertPublicUploadTarget} from './upload-target.js';
 
 const bundleCacheDir = path.join(os.homedir(), '.decent-worker', 'bundles');
 const defaultLog = (message: string) => process.stderr.write(`${message}\n`);
@@ -250,8 +251,12 @@ async function putOutputToPresignedUrl(params: {
   }
   let uploaded: Response;
   try {
+    // The link may come from a tenant: never upload into a private network,
+    // never follow a redirect (upload-target.ts).
+    await assertPublicUploadTarget(outputPutUrl);
     uploaded = await fetch(outputPutUrl, {
     method: 'PUT',
+    redirect: 'error',
     body: putBody,
     // The duplex hint is ignored by Bun and required by Node's undici for
     // stream bodies; typing it through a cast keeps one call site.

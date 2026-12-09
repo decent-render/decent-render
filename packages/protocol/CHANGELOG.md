@@ -4,7 +4,15 @@ Notable changes to `@decent-render/protocol`. The package is versioned
 independently of the wire `PROTOCOL_VERSION` (which stays **2**); the wire format
 itself is governed by `fixtures/v2.json` (the shared Rust⇄TS contract).
 
-## [Unreleased]
+## [0.2.1] — 2026-12-09
+
+- **Per-attempt delivery (driffs SDK-A2, 2026-10-09)** — `jobAssign` gains
+  one OPTIONAL field, `delivery: {envVariables}`: the tenant's short-lived,
+  attempt-scoped grants, minted by dispatch at assignment. The runner passes
+  them to Remotion as environment variables. Secret-bearing: never persisted
+  or logged (the Rust `Debug` prints only the entry count). Before this
+  release the field was only in the source, so `@decent-render/runner-core`
+  could not be built from npm; dispatch already sends it.
 
 - **Availability and sleep reason (unattended nodes, 2026-12-08)** — three
   OPTIONAL fields, no `PROTOCOL_VERSION` change: `heartbeat.available`
@@ -14,6 +22,8 @@ itself is governed by `fixtures/v2.json` (the shared Rust⇄TS contract).
   (closed set: `'sleep'` — the Mac was asleep before this register). Old
   peers ignore them. Shared fixtures add one case per field and reject
   fixtures for an unknown reason and a non-boolean `ping.available`.
+
+## [0.2.0] — 2026-09-14 (0.1.4 and 0.2.0 entries)
 
 - **R2 legacy cut: `jobAssign.codec` is now OPTIONAL** — a still job has no
   video codec, and dispatch no longer sends the round-1 `'h264'` stand-in

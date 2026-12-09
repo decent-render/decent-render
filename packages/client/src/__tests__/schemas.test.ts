@@ -27,11 +27,23 @@ describe('public API schemas', () => {
     expect(parsed.creditsSettled).toBe(5);
   });
 
-  it('rejects a completed render without outputUrl', () => {
+  it('parses a completed render delivered to the caller\'s storage (outputUrl null, outputDelivered true)', () => {
+    const parsed = renderStatusResponseSchema.parse({
+      renderId: 'job-render-1', status: 'complete', progress: 1,
+      outputUrl: null, outputDelivered: true, creditsReserved: 5, creditsSettled: 5,
+      error: null, createdAt: null, completedAt: null, verification: 'passed',
+      outputSizeInBytes: 647399,
+    });
+    expect(parsed.outputUrl).toBeNull();
+    expect(parsed.status === 'complete' && parsed.outputDelivered).toBe(true);
+  });
+
+  it('still rejects a completed render whose outputUrl is not a URL', () => {
     expect(() => renderStatusResponseSchema.parse({
       renderId: 'job-render-1', status: 'complete', progress: 1,
-      outputUrl: null, creditsReserved: 5, creditsSettled: 5,
-      error: null, createdAt: null, completedAt: null,
+      outputUrl: 'not a url', creditsReserved: 5, creditsSettled: 5,
+      error: null, createdAt: null, completedAt: null, verification: 'passed',
+      outputSizeInBytes: 1,
     })).toThrow();
   });
 

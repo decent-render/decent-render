@@ -21,7 +21,11 @@ on your machine and touches tenant content:
   included) is verifiable in `crates/supervisor-core/src/purge.rs`;
 - the **render path itself** is verifiable in `packages/runner-core`
   (`@decent-render/runner-core`): the bundle sha256 gate, the render settings,
-  the presigned upload of the output, and the working-directory purge.
+  the presigned upload of the output, and the working-directory purge. The
+  upload link may come from the tenant (it names its own storage), so the
+  runner uploads only to https hosts that resolve to public addresses and
+  never follows a redirect (`packages/runner-core/src/upload-target.ts`): a
+  link cannot point your Mac at your own home or office network.
 
 Your machine only ever holds platform bundles and transient job assets — never
 persisted user content.

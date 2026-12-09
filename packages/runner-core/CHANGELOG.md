@@ -1,6 +1,30 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 — 2026-12-09
+
+- **Upload only to public hosts**: the output upload link may now come from a
+  tenant (the farm's "caller names where the file lands"). Before the PUT the
+  runner checks the link is https and its host resolves only to public
+  addresses, and the PUT never follows redirects, so a link cannot aim an
+  operator's Mac at its own home or office network. Errors never contain the
+  link. `DECENT_RENDER_ALLOW_LOCAL_UPLOAD=1` lifts the rule for tests and
+  local stacks that upload to 127.0.0.1.
+
+- **Per-attempt delivery (driffs SDK-A2)**: a `jobAssign` carrying
+  `delivery.envVariables` passes them to Remotion (`selectComposition`,
+  `renderMedia`, `renderStill`) through `envVariables`, the channel Lambda
+  uses, so the render page can fetch the tenant's granted files. Never
+  logged. Requires protocol ^0.2.1. The payloads built from runner-core
+  0.2.0 drop this field, so until this release the grants dispatch sends
+  never reach the render page.
+
+- **Upload receipt**: the runner emits a receipt the moment the upload is
+  confirmed, before metrics, `done` and exit, so a crash during teardown no
+  longer turns a finished, uploaded render into a failure. The receipt binds
+  job, attempt and output key; the supervisor refuses foreign, stale or
+  duplicate receipts.
+
+## 0.2.0 and earlier
 
 - **R2 legacy cut (0.2.0)**: `jobAssign.codec` arrives as `Codec | undefined`
   (protocol 0.2.0 made it optional so still jobs omit it). The video branch

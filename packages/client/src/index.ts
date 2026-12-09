@@ -42,6 +42,9 @@ export type {
   WebhookEndpoint,
   WorkerAvailabilityResponse,
 } from './schemas.js';
+export {s3Destination, MAX_PRESIGN_EXPIRES_SECONDS} from './s3-destination.js';
+export type {OutputDestination, S3DestinationOptions} from './s3-destination.js';
+import type {OutputDestination} from './s3-destination.js';
 
 const DEFAULT_API_URL = 'https://decent-render-dispatch.fly.dev';
 
@@ -140,7 +143,18 @@ export type RenderMediaOnFarmOptions = RequestOptions & EnqueueRenderRequest & {
 /** The result of a completed render. `creditsSettled` is null when the job
  * completed before measured settlement existed (pre-migration-0016 rows). */
 export type RenderMediaOnFarmResult = {
-  outputUrl: string;
+  /**
+   * Farm-hosted short-lived link to the output. NULL when the output was
+   * delivered to the caller's own storage (`outputDelivered: true`).
+   */
+  outputUrl: string | null;
+  /**
+   * True when the node wrote the file to the caller's `output` destination
+   * (its upload was accepted; dispatch reads the size via `checkUrl`);
+   * outputUrl is then null.
+   * False on a farm-hosted output, and on dispatches predating the field.
+   */
+  outputDelivered: boolean;
   renderId: string;
   creditsSettled: number | null;
   verification: RenderStatusResponse['verification'];
@@ -208,8 +222,13 @@ export async function renderMediaOnFarm(options: RenderMediaOnFarmOptions): Prom
     }
     options.onProgress?.(status);
     if (status.status === 'complete') {
+      const outputDelivered = status.outputDelivered ?? false;
+      if (status.outputUrl === null && !outputDelivered) {
+        throw new FarmApiError(500, `Render ${status.renderId} completed with neither an outputUrl nor a delivered output`, 'OUTPUT_MISSING', status, 'client');
+      }
       return {
         outputUrl: status.outputUrl,
+        outputDelivered,
         renderId: status.renderId,
         // Null when the job completed before measured settlement existed.
         creditsSettled: status.creditsSettled,
@@ -270,6 +289,11 @@ export type RenderStillOnFarmOptions = RequestOptions & {
   /** Free render on company fleet, gated server-side by workspace entitlement. */
   selfRender?: boolean;
   /**
+   * Where the PNG lands: two presigned links into the caller's own bucket
+   * (see `s3Destination()`). Absent ⇒ farm-hosted `url`.
+   */
+  output?: OutputDestination;
+  /**
    * Node-selection hint only (no price effect). Default 'gpu': the
    * certification stills target WebGPU-capture compositions, which must
    * land on a gpu-capable node. Pass 'standard' for plain DOM stills.
@@ -283,8 +307,13 @@ export type RenderStillOnFarmOptions = RequestOptions & {
 };
 
 export type RenderStillOnFarmResult = {
-  /** One-shot presigned HTTPS URL to the lossless PNG (15-minute TTL). */
-  url: string;
+  /**
+   * One-shot presigned HTTPS URL to the lossless PNG (15-minute TTL). NULL
+   * when the PNG was delivered to the caller's `output` destination.
+   */
+  url: string | null;
+  /** True when the PNG went to the caller's `output` destination (url is then null). */
+  outputDelivered: boolean;
   /** MEASURED size of the PNG object (dispatch HEADs it before completing). */
   sizeInBytes: number;
   /** Farm job id, for auditability. */
@@ -340,6 +369,7 @@ export async function renderStillOnFarm(options: RenderStillOnFarmOptions): Prom
     fps: options.fps,
     durationFrames: options.durationFrames,
     selfRender: options.selfRender,
+    output: options.output,
     kind: options.kind ?? 'gpu',
     // Schema defaults, passed explicitly to satisfy the EnqueueRenderRequest
     // output type: INERT for stills (the wire/runner branch on `still`).
@@ -364,6 +394,7 @@ export async function renderStillOnFarm(options: RenderStillOnFarmOptions): Prom
   }
   return {
     url: result.outputUrl,
+    outputDelivered: result.outputDelivered,
     sizeInBytes: result.outputSizeInBytes,
     renderId: result.renderId,
     frame: options.frame,

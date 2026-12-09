@@ -117,6 +117,7 @@ describe('renderStillOnFarm (FARM-STILL)', () => {
     const result = await renderStillOnFarm(stillOptions);
     expect(result).toEqual({
       url: 'https://cdn.test/still-f12.png?sig=1',
+      outputDelivered: false,
       sizeInBytes: 24601,
       renderId: 'job-still-1',
       frame: 12,
