@@ -2,6 +2,12 @@
 
 ## 0.6.0 — 2026-12-09
 
+- **Type change (breaking for TypeScript callers):** `outputUrl` on the
+  render result and complete status, and `url` on the still result, are now
+  `string | null` (they were `string`). Code that passes them where a
+  `string` is required must handle null. Nothing changes at run time for
+  callers that do not pass `output`: their URL is always a string.
+
 - **Output destination** (2026-12-08): the caller names where the finished
   file lands; the farm stores no video. `enqueueRenderRequestSchema` gains an
   OPTIONAL `output: {uploadUrl, checkUrl}` (https-only, max 2048 chars each):
@@ -22,7 +28,8 @@
   Crypto — Node, Bun, Workers; no new dependency). Storage keys never leave
   the caller's process. Region defaults to `auto`, expiry to 24 h (capped at
   7 days), path style by default. Verified against the AWS S3 SigV4
-  presigned-URL example.
+  presigned-URL example. Refuses a key that is only slashes (it would sign
+  the bucket itself) and an endpoint with a path.
 - **Enqueue warnings** (2026-12-08): `enqueueRenderResponseSchema` gains an
   OPTIONAL `warnings: [{code, message}]`. One code today:
   `no_active_webhook_endpoint` — the workspace has no active webhook

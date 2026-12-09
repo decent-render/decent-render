@@ -116,12 +116,18 @@ export async function s3Destination(options: S3DestinationOptions): Promise<Outp
   const endpoint = new URL(options.endpoint);
   if (endpoint.protocol !== 'https:') throw new TypeError('s3Destination: endpoint must be https://');
   if (!options.bucket) throw new TypeError('s3Destination: bucket is required');
-  if (!options.key) throw new TypeError('s3Destination: key is required');
+  if (endpoint.pathname !== '/' || endpoint.search || endpoint.hash) {
+    throw new TypeError('s3Destination: endpoint must be an origin only (no path or query); put the folder in key');
+  }
+  // Leading slashes are dropped; a key that is ONLY slashes would sign the
+  // bucket itself (PUT = create bucket, GET = list objects), so refuse it.
+  const objectKey = (options.key ?? '').replace(/^\/+/, '');
+  if (!objectKey) throw new TypeError('s3Destination: key is required');
   const region = options.region ?? 'auto';
   const requested = options.expiresInSeconds ?? 24 * 3600;
   if (!Number.isFinite(requested) || requested < 1) throw new RangeError('s3Destination: expiresInSeconds must be >= 1');
   const expires = Math.min(Math.floor(requested), MAX_PRESIGN_EXPIRES_SECONDS);
-  const encodedKey = encodeKey(options.key.replace(/^\/+/, ''));
+  const encodedKey = encodeKey(objectKey);
   const forcePathStyle = options.forcePathStyle ?? true;
   const host = forcePathStyle ? endpoint.host : `${options.bucket}.${endpoint.host}`;
   const base = {

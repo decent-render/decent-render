@@ -135,6 +135,13 @@ describe('s3Destination', () => {
     expect(new URL(uploadUrl).searchParams.get('X-Amz-SignedHeaders')).toBe('host');
   });
 
+  it('refuses a key of only slashes (would sign the bucket) and an endpoint with a path', async () => {
+    await expect(s3Destination({...awsExample, key: '/'})).rejects.toThrow('key is required');
+    await expect(s3Destination({...awsExample, key: '///'})).rejects.toThrow('key is required');
+    await expect(s3Destination({...awsExample, endpoint: 'https://s3.amazonaws.com/prefix'})).rejects.toThrow('origin only');
+    await expect(s3Destination({...awsExample, endpoint: 'https://s3.amazonaws.com/'})).resolves.toBeTruthy();
+  });
+
   it('caps expiry at 7 days and defaults to 24 h', async () => {
     const capped = await s3Destination({...awsExample, expiresInSeconds: 30 * 24 * 3600});
     expect(new URL(capped.uploadUrl).searchParams.get('X-Amz-Expires')).toBe('604800');
