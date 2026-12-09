@@ -323,6 +323,11 @@ pub async fn probe(executable: &Path) -> Result<(), String> {
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
             .arg("--disable-extensions")
+            // Never touch the macOS keychain: without these Chrome asks for
+            // "Chromium Safe Storage" and the logged-in user gets a password
+            // dialog on every check (Remotion passes the same two flags).
+            .arg("--use-mock-keychain")
+            .arg("--password-store=basic")
             .arg(format!("--user-data-dir={}", profile.display()))
             .arg("--dump-dom")
             .arg("about:blank")
@@ -595,6 +600,28 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_never_touches_the_keychain() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let args = dir.path().join("args");
+        let fake = dir.path().join("chrome");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\necho \"$@\" > '{}'\necho '<html></html>'\n",
+                args.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        probe(&fake).await.unwrap();
+        let seen = std::fs::read_to_string(&args).unwrap();
+        assert!(seen.contains("--use-mock-keychain"), "{seen}");
+        assert!(seen.contains("--password-store=basic"), "{seen}");
     }
 
     /// Manual: `DECENT_TEST_CHROME=<path to Chrome for Testing> cargo test

@@ -24,7 +24,8 @@ The format follows Keep a Changelog and semantic versioning.
     Mac … Logging in to the Mac's desktop usually fixes it", `decent doctor`
     shows a FAIL `chrome` line, and the TUI shows it in yellow.
   - It recovers by itself: it test-starts Chrome headless on `about:blank`
-    (about a second, nothing rendered, nothing downloaded) after 1, 2, 5, 10
+    (about a second, nothing rendered, nothing downloaded, never touching
+    the macOS keychain) after 1, 2, 5, 10
     and then every 15 minutes, and takes jobs again on the first success.
   - Once per start of the node, the same check runs against the cached
     Chrome before the first job, so a Mac that restarted logged out steps
