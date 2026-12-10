@@ -20,7 +20,17 @@ itself is governed by `fixtures/v2.json` (the shared Rust⇄TS contract).
     file names only), string params, a memory and time budget, `purgeAfter`.
   - New worker frame `taskComplete`: per-item `ok` and short `error`,
     `wallMs` and `itemsDone`.
-  - Shared fixtures: 8 accept cases and 11 rejects (slots summing to 0,
+  - `heartbeat.lightAvailable`: whether the node takes light tasks right now.
+    `available` keeps its meaning for renders, so a Mac whose Chrome cannot
+    start (nobody logged in) can still run model tasks. Absent = no light
+    slot; null refused.
+  - **Task runner contract v1** (`TaskRunnerEventSchema`,
+    `TASK_RUNNER_CONTRACT_VERSION`, `fixtures/task-runner-stdout-v1.json`):
+    how the node starts a task runner (the `taskAssign` on stdin, an
+    environment allowlist) and the NDJSON events it reports (`progress`,
+    `item`, `done`, `error` with a closed `kind`). Rust mirror:
+    `supervisor-core/src/task_runner.rs`.
+  - Shared fixtures: 9 accept cases and 12 rejects (slots summing to 0,
     unknown gpuCompute, duplicate item ids, no items, item without outputs,
     bad task name, render slot, purgeAfter false, malformed sha256, zero
     budget, an output name that is a path).

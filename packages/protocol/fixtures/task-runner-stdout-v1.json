@@ -1,0 +1,142 @@
+{
+  "contractVersion": 1,
+  "description": "Task runner stdout contract v1 (decent 0.1.0): NDJSON events a task runner (for example the depth runner) writes on stdout for the node supervisor. TS: src/task-runner.ts (TaskRunnerEventSchema). Rust: crates/supervisor-core/src/task_runner.rs (TaskRunnerEvent). Both accept every accept case and reject every reject case.",
+  "accept": [
+    {
+      "name": "progress",
+      "line": {
+        "type": "progress",
+        "itemsDone": 1,
+        "itemsTotal": 20
+      }
+    },
+    {
+      "name": "progress at zero",
+      "line": {
+        "type": "progress",
+        "itemsDone": 0,
+        "itemsTotal": 1
+      }
+    },
+    {
+      "name": "item ok with time",
+      "line": {
+        "type": "item",
+        "id": "photo-01",
+        "ok": true,
+        "ms": 1140
+      }
+    },
+    {
+      "name": "item ok without time",
+      "line": {
+        "type": "item",
+        "id": "photo-01",
+        "ok": true
+      }
+    },
+    {
+      "name": "item failed with error",
+      "line": {
+        "type": "item",
+        "id": "photo-02",
+        "ok": false,
+        "error": "input is not an image"
+      }
+    },
+    {
+      "name": "done",
+      "line": {
+        "type": "done",
+        "wallMs": 23500
+      }
+    },
+    {
+      "name": "error out-of-memory",
+      "line": {
+        "type": "error",
+        "kind": "out-of-memory",
+        "message": "MPS backend out of memory"
+      }
+    },
+    {
+      "name": "error upload",
+      "line": {
+        "type": "error",
+        "kind": "upload",
+        "message": "PUT returned 403"
+      }
+    }
+  ],
+  "reject": [
+    {
+      "name": "unknown type",
+      "reason": "closed set of event types",
+      "line": {
+        "type": "log",
+        "message": "hello"
+      }
+    },
+    {
+      "name": "progress with zero total",
+      "reason": "a task has at least one item",
+      "line": {
+        "type": "progress",
+        "itemsDone": 0,
+        "itemsTotal": 0
+      }
+    },
+    {
+      "name": "progress negative",
+      "reason": "counts are never negative",
+      "line": {
+        "type": "progress",
+        "itemsDone": -1,
+        "itemsTotal": 2
+      }
+    },
+    {
+      "name": "item without ok",
+      "reason": "every item result says ok or not",
+      "line": {
+        "type": "item",
+        "id": "photo-01"
+      }
+    },
+    {
+      "name": "item with empty id",
+      "reason": "item ids are 1 to 64 characters",
+      "line": {
+        "type": "item",
+        "id": "",
+        "ok": true
+      }
+    },
+    {
+      "name": "done without wallMs",
+      "reason": "done carries the wall time",
+      "line": {
+        "type": "done"
+      }
+    },
+    {
+      "name": "error with unknown kind",
+      "reason": "closed set of error kinds",
+      "line": {
+        "type": "error",
+        "kind": "cosmic-ray",
+        "message": "x"
+      }
+    },
+    {
+      "name": "item error too long",
+      "reason": "errors are at most 500 characters",
+      "line": {
+        "type": "item",
+        "id": "a",
+        "ok": false,
+        "error": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      }
+    }
+  ]
+}

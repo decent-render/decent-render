@@ -137,6 +137,15 @@ export const HeartbeatMessageSchema = z.object({
 			light: z.number().int().nonnegative(),
 		})
 		.optional(),
+	/**
+	 * Whether the node takes LIGHT tasks right now (0.1.0). `available` keeps
+	 * its meaning for renders (and older dispatches read only it): a Mac
+	 * whose Chrome cannot start, for example with nobody logged in, sends
+	 * `available: false` but can still run model tasks, which need no
+	 * desktop (measured on Mac-min-1, 2026-12-10). Paused on the node means
+	 * false for both. Absent = the node has no light slot.
+	 */
+	lightAvailable: z.boolean().optional(),
 });
 
 export const JobAcceptedMessageSchema = z.object({
@@ -541,3 +550,5 @@ export const ServerMessageSchema = z.discriminatedUnion('type', [
 	UpdateAvailableMessageSchema,
 ]);
 export type ServerMessage = z.infer<typeof ServerMessageSchema>;
+
+export * from './task-runner.js';

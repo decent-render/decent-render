@@ -244,6 +244,20 @@ pub struct HeartbeatMessage {
     /// `current_job_count`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub busy: Option<SlotCounts>,
+    /// Whether the node takes LIGHT tasks right now (0.1.0). `available`
+    /// keeps its meaning for renders; a Mac whose Chrome cannot start can
+    /// still run model tasks. Absent = no light slot. Present means a
+    /// boolean (null is refused, as in TS).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_bool"
+    )]
+    pub light_available: Option<bool>,
+}
+
+fn present_bool<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(d).map(Some)
 }
 
 /// `heartbeat.notReadyReason`. Closed set; an unknown value (or null) is a
@@ -1102,6 +1116,7 @@ mod tests {
                 available: None,
                 not_ready_reason: None,
                 busy: None,
+                light_available: None,
             })
         );
     }

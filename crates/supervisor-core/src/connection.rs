@@ -1088,6 +1088,7 @@ async fn run_session(
                     not_ready_reason,
                     // Slots per class arrive with the light slot (0.1.0, P3).
                     busy: None,
+                    light_available: None,
                 });
                 if sink.send(Message::Text(send(msg))).await.is_err() {
                     // PACKET 5: the socket died with a job still in flight —

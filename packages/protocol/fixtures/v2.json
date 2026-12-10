@@ -611,6 +611,22 @@
           "itemsDone": 1
         }
       }
+    },
+    {
+      "name": "heartbeat (Chrome cannot start, light tasks still taken: lightAvailable, 0.1.0)",
+      "direction": "worker",
+      "wire": {
+        "type": "heartbeat",
+        "tenant": "driffs",
+        "currentJobCount": 1,
+        "available": false,
+        "notReadyReason": "nobody-logged-in",
+        "busy": {
+          "render": 0,
+          "light": 1
+        },
+        "lightAvailable": true
+      }
     }
   ],
   "reject": [
@@ -1413,6 +1429,17 @@
           "maxSeconds": 600
         },
         "purgeAfter": true
+      }
+    },
+    {
+      "name": "heartbeat with lightAvailable null",
+      "direction": "worker",
+      "reason": "lightAvailable is absent or a boolean; null would read as 'no light slot' on one side and fail on the other.",
+      "wire": {
+        "type": "heartbeat",
+        "tenant": "driffs",
+        "currentJobCount": 0,
+        "lightAvailable": null
       }
     }
   ]
