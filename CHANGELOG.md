@@ -8,6 +8,8 @@ The format follows Keep a Changelog and semantic versioning.
 
 ## [Unreleased]
 
+## [0.0.16] - 2026-12-09
+
 ### Fixed
 
 - **A Mac whose Chrome can't start no longer fails customers' jobs.** On
