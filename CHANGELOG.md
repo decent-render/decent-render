@@ -8,6 +8,19 @@ The format follows Keep a Changelog and semantic versioning.
 
 ## [Unreleased]
 
+## [0.0.17] - 2026-12-10
+
+### Fixed
+
+- **`decent upgrade` typed in Terminal no longer freezes.** On 2026-12-10
+  on Mac-min-1 it asked to upgrade 0.0.15 to 0.0.16 and then hung: it ran
+  Homebrew as a background job of the terminal, and macOS stops a
+  background job the moment it touches the terminal, so Homebrew sat
+  stopped until the 10-minute limit. The upgrade now hands Homebrew the
+  terminal while it runs, as a shell does, and takes it back after; the
+  10-minute limit still applies. Upgrades the node runs on its own have no
+  terminal and are unchanged.
+
 ## [0.0.16] - 2026-12-09
 
 ### Fixed

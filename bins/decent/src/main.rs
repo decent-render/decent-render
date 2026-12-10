@@ -827,6 +827,12 @@ fn run_bounded(
     use std::os::unix::process::CommandExt;
     command.process_group(0);
     let mut child = command.spawn()?;
+    // Typed in a terminal (`decent upgrade`): the new group is a BACKGROUND
+    // job there, and macOS stops it the moment it touches the terminal
+    // (2026-12-10, brew froze in state T on Mac-min-1). Hand it the
+    // terminal like a shell does for a foreground job, and take it back
+    // after. Unattended (daemon, no terminal) nothing changes.
+    let _foreground = TerminalForeground::give_to(child.id() as libc::pid_t);
     let deadline = std::time::Instant::now() + timeout;
     loop {
         if let Some(status) = child.try_wait()? {
@@ -853,6 +859,50 @@ fn run_bounded(
             anyhow::bail!("{label} timed out after {}s", timeout.as_secs());
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// While alive, the terminal on stdin belongs to a child's process group;
+/// on drop it returns to this process's group. A no-op when stdin is not
+/// a terminal or this process is not the terminal's foreground job.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct TerminalForeground {
+    ours: Option<libc::pid_t>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl TerminalForeground {
+    fn give_to(child_group: libc::pid_t) -> Self {
+        let fd = libc::STDIN_FILENO;
+        // SAFETY: isatty, getpgrp and tcgetpgrp only read process and
+        // terminal state; tcsetpgrp is given a group this process created.
+        unsafe {
+            if libc::isatty(fd) != 1 || libc::tcgetpgrp(fd) != libc::getpgrp() {
+                return Self { ours: None };
+            }
+            let ours = libc::getpgrp();
+            if libc::tcsetpgrp(fd, child_group) != 0 {
+                return Self { ours: None };
+            }
+            // It may have touched the terminal and stopped before the handoff.
+            libc::kill(-child_group, libc::SIGCONT);
+            Self { ours: Some(ours) }
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl Drop for TerminalForeground {
+    fn drop(&mut self) {
+        let Some(ours) = self.ours else { return };
+        // SAFETY: taking the terminal back from the background raises
+        // SIGTTOU, which would stop this process; ignore it for the call
+        // and restore the previous disposition right after.
+        unsafe {
+            let previous = libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+            libc::tcsetpgrp(libc::STDIN_FILENO, ours);
+            libc::signal(libc::SIGTTOU, previous);
+        }
     }
 }
 
@@ -3854,9 +3904,16 @@ mod packet40_tests {
 mod upgrade_tests {
     use super::*;
 
+    /// `run_bounded` hands the one terminal to its child: tests that call it
+    /// take turns, or one test's child holds the terminal while another's
+    /// is a background job (not a case real use has: one upgrade at a time).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    static TERMINAL_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn bounded_command_kills_a_stuck_process_group() {
+        let _turn = TERMINAL_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let mut command = std::process::Command::new("sh");
         command.args(["-c", "sleep 30"]);
         let started = std::time::Instant::now();
@@ -3868,6 +3925,34 @@ mod upgrade_tests {
         .unwrap_err();
         assert!(format!("{err:#}").contains("timed out"));
         assert!(started.elapsed() < std::time::Duration::from_secs(7));
+    }
+
+    /// 2026-12-10: `decent upgrade` typed in Terminal on Mac-min-1 froze —
+    /// brew ran in its own process group, touched the terminal, and macOS
+    /// stopped it (state T) until the 10-minute bound. Needs a real
+    /// terminal, so it is ignored in CI; run it through `script`:
+    /// `script -q /dev/null cargo test -p decent -- --ignored terminal`.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    #[ignore = "needs a terminal: run under `script`"]
+    fn bounded_command_in_a_terminal_can_use_the_terminal() {
+        let _turn = TERMINAL_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: isatty has no preconditions.
+        assert!(
+            unsafe { libc::isatty(libc::STDIN_FILENO) } == 1,
+            "run this under `script` so stdin is a terminal"
+        );
+        let mut command = std::process::Command::new("sh");
+        // `stty -g | stty` reads then sets the terminal settings: a
+        // background process group is stopped (SIGTTOU) on the set.
+        command.args(["-c", "stty \"$(stty -g)\""]);
+        let status = run_bounded(
+            &mut command,
+            std::time::Duration::from_secs(5),
+            "terminal command",
+        )
+        .expect("finishes instead of freezing");
+        assert!(status.success());
     }
 
     #[test]
