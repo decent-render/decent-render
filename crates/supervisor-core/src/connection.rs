@@ -563,6 +563,10 @@ pub(crate) mod sleep_watch {
     }
 }
 
+// Eight inputs: the session's config and identity plus the four pieces of
+// state that outlive one session (shutdown, sweep keys, cancel acks,
+// keep-awake). Bundling them in a struct would only rename them.
+#[allow(clippy::too_many_arguments)]
 async fn run_session(
     config: &ConnectionConfig,
     request: &tokio_tungstenite::tungstenite::handshake::client::Request,
@@ -571,6 +575,7 @@ async fn run_session(
     shutdown: &mut oneshot::Receiver<()>,
     protected_keys: &mut Vec<String>,
     pending_cancel_acks: &mut Vec<JobCanceledAckMessage>,
+    keep_awake: &mut ReconnectKeepAwake,
 ) -> anyhow::Result<Disconnect> {
     // Initialize status snapshot with identity + dispatch URL.
     obs.update_status(|s| {
@@ -610,7 +615,7 @@ async fn run_session(
                 obs.update_status(|s| s.connection = ConnectionState::Disconnected);
                 return Ok(Disconnect::Shutdown);
             }
-            result = connect_async(request.clone()) => result,
+            result = connect_with_timeout(connect_async(request.clone()), CONNECT_TIMEOUT) => result,
         };
         match connect {
             Ok((ws, _resp)) => break ws,
@@ -841,11 +846,13 @@ async fn run_session(
     }
     // Registered and not paused = available for jobs: keep the Mac out of
     // system sleep (mains power only). Reconciled every second by
-    // `availability_tick`; dropped on every return path of run_session, so a
-    // disconnected, paused or stopped node lets the Mac sleep.
-    let mut available_keep_awake: Option<crate::keepawake::AvailableKeepAwake> = obs
-        .is_available()
-        .then(crate::keepawake::AvailableKeepAwake::acquire);
+    // `availability_tick`. The hold lives in `run_until_exit`, not here, so a
+    // reconnect does NOT drop it: on 2026-12-10 a dispatch redeploy dropped
+    // the old per-session guard, the idle Mac slept within seconds, and the
+    // node stayed offline. A paused node lets the Mac sleep at once; a node
+    // that cannot get back to dispatch lets it sleep after
+    // KEEP_AWAKE_RECONNECT_GRACE.
+    keep_awake.registered(obs.is_available());
     let mut availability_tick = tokio::time::interval(Duration::from_secs(1));
     availability_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     sleep_watch::touch();
@@ -1020,13 +1027,7 @@ async fn run_session(
                     return Ok(Disconnect::Abnormal);
                 }
                 browser_health_tick(obs);
-                match (obs.is_available(), available_keep_awake.is_some()) {
-                    (true, false) => {
-                        available_keep_awake = Some(crate::keepawake::AvailableKeepAwake::acquire());
-                    }
-                    (false, true) => available_keep_awake = None,
-                    _ => {}
-                }
+                keep_awake.reconcile(obs.is_available());
             }
             _ = auto_upgrade_tick.tick(), if config.auto_upgrade.is_some() => {
                 let idle = in_flight.is_none()
@@ -1716,6 +1717,97 @@ impl ReconnectBackoff {
     }
 }
 
+/// Upper bound on one dispatch connect (TCP, TLS and the WebSocket
+/// handshake). `connect_async` has no timeout of its own: on 2026-12-10 a
+/// connect started just before the Mac slept never returned after it woke,
+/// and the node sat in "Connecting" with no log line until it was
+/// restarted. A timed-out attempt counts as one failed attempt and is
+/// retried like any unreachable dispatch.
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a node that lost dispatch keeps the Mac awake while it tries to
+/// get back. Long enough to ride out a dispatch redeploy or a short network
+/// drop; short enough that an outage does not hold a Mac awake for hours.
+pub(crate) const KEEP_AWAKE_RECONNECT_GRACE: Duration = Duration::from_secs(10 * 60);
+
+/// Runs one connect attempt under `limit`; a timeout becomes an IO
+/// `TimedOut` error so the caller's retry path handles it unchanged.
+pub(crate) async fn connect_with_timeout<T>(
+    connect: impl std::future::Future<Output = Result<T, tokio_tungstenite::tungstenite::Error>>,
+    limit: Duration,
+) -> Result<T, tokio_tungstenite::tungstenite::Error> {
+    match tokio::time::timeout(limit, connect).await {
+        Ok(result) => result,
+        Err(_) => Err(tokio_tungstenite::tungstenite::Error::Io(
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("connect to dispatch timed out after {}s", limit.as_secs()),
+            ),
+        )),
+    }
+}
+
+/// The while-available keep-awake, owned across sessions by
+/// [`run_until_exit`]. Generic over the guard so the policy is testable
+/// without spawning caffeinate.
+#[derive(Debug)]
+pub(crate) struct KeepAwakeHold<G> {
+    guard: Option<G>,
+    disconnected_since: Option<std::time::Instant>,
+    acquire: fn() -> G,
+}
+
+pub(crate) type ReconnectKeepAwake = KeepAwakeHold<crate::keepawake::AvailableKeepAwake>;
+
+impl Default for ReconnectKeepAwake {
+    fn default() -> Self {
+        Self::new(crate::keepawake::AvailableKeepAwake::acquire)
+    }
+}
+
+impl<G> KeepAwakeHold<G> {
+    pub(crate) fn new(acquire: fn() -> G) -> Self {
+        Self {
+            guard: None,
+            disconnected_since: None,
+            acquire,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_held(&self) -> bool {
+        self.guard.is_some()
+    }
+
+    /// A session registered: the node is back, the grace clock stops.
+    pub(crate) fn registered(&mut self, available: bool) {
+        self.disconnected_since = None;
+        self.reconcile(available);
+    }
+
+    /// Hold while available, release while paused.
+    pub(crate) fn reconcile(&mut self, available: bool) {
+        match (available, self.guard.is_some()) {
+            (true, false) => self.guard = Some((self.acquire)()),
+            (false, true) => self.guard = None,
+            _ => {}
+        }
+    }
+
+    /// A session ended and the node will reconnect: keep holding until the
+    /// node has been away from dispatch for longer than `grace`.
+    pub(crate) fn disconnected(&mut self, now: std::time::Instant, grace: Duration) {
+        let since = *self.disconnected_since.get_or_insert(now);
+        if self.guard.is_some() && now.saturating_duration_since(since) >= grace {
+            tracing::info!(
+                grace_s = grace.as_secs(),
+                "dispatch unreachable for the whole grace period — letting the Mac sleep"
+            );
+            self.guard = None;
+        }
+    }
+}
+
 /// PACKET 23: the process-level entry point callers use.
 ///
 /// Wraps [`run_session`] in the reconnect loop: any non-terminal
@@ -1791,6 +1883,10 @@ pub async fn run_until_exit(
     // limit): a restarting node's fresh sweep is the backstop for those.
     let mut pending_cancel_acks: Vec<JobCanceledAckMessage> = Vec::new();
 
+    // The while-available keep-awake, held ACROSS reconnects (see
+    // ReconnectKeepAwake). Dropped on every return from here.
+    let mut keep_awake = ReconnectKeepAwake::default();
+
     loop {
         let session_start = std::time::Instant::now();
         // A reconnect after sleep says so in its register (2026-12-08).
@@ -1806,6 +1902,7 @@ pub async fn run_until_exit(
             &mut shutdown,
             &mut last_protected,
             &mut pending_cancel_acks,
+            &mut keep_awake,
         )
         .await
         {
@@ -1822,6 +1919,7 @@ pub async fn run_until_exit(
                 // A session that held ≥ the cap-window was healthy: start
                 // a fresh exponential cycle. A short one keeps climbing.
                 backoff.session_lasted(session_start.elapsed());
+                keep_awake.disconnected(std::time::Instant::now(), KEEP_AWAKE_RECONNECT_GRACE);
                 let retry_delay = backoff.next_delay();
                 tracing::warn!(
                     reason = ?disconnect,

@@ -8,6 +8,19 @@ The format follows Keep a Changelog and semantic versioning.
 
 ## [Unreleased]
 
+## [0.0.18] - 2026-12-10
+
+### Fixed
+
+- **A node no longer drops off the farm when dispatch restarts.** On
+  2026-12-10 a dispatch redeploy closed Mac-min-1's connection; the node let
+  go of its stay-awake hold while it reconnected, the idle Mac slept within
+  seconds, and the connect it had started never returned after the Mac woke:
+  the node showed "Connecting" with no log line until it was restarted by
+  hand. Now the stay-awake hold is kept across reconnects for up to 10
+  minutes (a pause still releases it at once), and every connect attempt
+  gives up after 30 s and is retried like any unreachable dispatch.
+
 ## [0.0.17] - 2026-12-10
 
 ### Fixed

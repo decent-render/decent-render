@@ -4394,3 +4394,75 @@ fn a2_a_parseable_invalid_frame_never_logs_a_nested_delivery() {
     }
     assert!(leaks.is_empty(), "{}", leaks.join("\n"));
 }
+
+// 2026-12-10, Mac-min-1: a dispatch redeploy dropped the keep-awake, the Mac
+// slept, and the connect in flight never returned after it woke.
+
+#[tokio::test]
+async fn a_connect_that_never_returns_times_out_as_a_retryable_io_error() {
+    let never = std::future::pending::<Result<(), tokio_tungstenite::tungstenite::Error>>();
+    let started = std::time::Instant::now();
+    let err = connect_with_timeout(never, Duration::from_millis(50))
+        .await
+        .unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    match err {
+        tokio_tungstenite::tungstenite::Error::Io(io) => {
+            assert_eq!(io.kind(), std::io::ErrorKind::TimedOut);
+        }
+        other => panic!("expected an IO timeout, got {other:?}"),
+    }
+    assert!(!is_auth_rejection(
+        &tokio_tungstenite::tungstenite::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "t"
+        ))
+    ));
+}
+
+#[tokio::test]
+async fn a_connect_that_returns_in_time_passes_through() {
+    let ok = async { Ok::<u8, tokio_tungstenite::tungstenite::Error>(7) };
+    assert_eq!(
+        connect_with_timeout(ok, Duration::from_secs(5))
+            .await
+            .unwrap(),
+        7
+    );
+}
+
+#[test]
+fn keep_awake_survives_a_reconnect_and_ends_after_the_grace() {
+    let mut hold = KeepAwakeHold::new(|| ());
+    let grace = Duration::from_secs(600);
+    let t0 = std::time::Instant::now();
+    hold.registered(true);
+    assert!(hold.is_held());
+    // Dispatch redeploys: the session ends, the Mac must stay awake.
+    hold.disconnected(t0, grace);
+    assert!(hold.is_held());
+    hold.disconnected(t0 + Duration::from_secs(599), grace);
+    assert!(hold.is_held());
+    // Back on dispatch: the grace clock resets.
+    hold.registered(true);
+    hold.disconnected(t0 + Duration::from_secs(700), grace);
+    assert!(hold.is_held());
+    // Away for the whole grace period: let the Mac sleep.
+    hold.disconnected(t0 + Duration::from_secs(1300), grace);
+    assert!(!hold.is_held());
+    // A later register takes it again.
+    hold.registered(true);
+    assert!(hold.is_held());
+}
+
+#[test]
+fn keep_awake_is_released_at_once_when_paused() {
+    let mut hold = KeepAwakeHold::new(|| ());
+    hold.registered(true);
+    hold.reconcile(false);
+    assert!(!hold.is_held());
+    hold.registered(false);
+    assert!(!hold.is_held());
+    hold.reconcile(true);
+    assert!(hold.is_held());
+}
