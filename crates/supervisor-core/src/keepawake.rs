@@ -315,8 +315,11 @@ static AVAILABLE_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU
 ///
 /// `caffeinate -s` prevents system sleep and is honoured ONLY on mains power:
 /// a laptop on battery still sleeps normally, and the display may always
-/// sleep. Released (Drop) on pause, disconnect and shutdown, so a paused or
-/// stopped node lets the Mac sleep again. The per-render `-i` guard
+/// sleep. Released (Drop) on pause and shutdown, so a paused or stopped node
+/// lets the Mac sleep again. A disconnect does NOT release it at once: the
+/// guard is held across reconnects for up to `KEEP_AWAKE_RECONNECT_GRACE`
+/// (connection.rs), because releasing it on a dispatch redeploy let an idle
+/// Mac sleep mid-reconnect (Mac-min-1, 2026-12-10). The per-render `-i` guard
 /// ([`JobKeepAwake`]) is unchanged and still covers battery-powered renders.
 #[derive(Debug)]
 pub struct AvailableKeepAwake {
