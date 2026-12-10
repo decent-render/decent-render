@@ -4396,3 +4396,566 @@ fn a2_a_parseable_invalid_frame_never_logs_a_nested_delivery() {
     }
     assert!(leaks.is_empty(), "{}", leaks.join("\n"));
 }
+
+// ── SLOTS (0.1.0): a model task in the light slot beside a render ───────────
+
+#[cfg(unix)]
+fn test_sha(tag: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("{tag}-{}", std::process::id()).as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Seed a cached task runner package (`task-runners/<sha>/decent-task-runner`).
+#[cfg(unix)]
+fn seed_fake_task_runner(sha: &str, script: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = test_worker_root().join("task-runners").join(sha);
+    std::fs::create_dir_all(&dir).unwrap();
+    let runner = dir.join("decent-task-runner");
+    std::fs::write(&runner, script).unwrap();
+    std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+    dir
+}
+
+#[cfg(unix)]
+fn task_assign_json(job_id: &str, runner_sha: &str, items: &[&str], memory_mb: u32) -> String {
+    let items: Vec<String> = items
+        .iter()
+        .map(|id| {
+            format!(
+                r#"{{"id":"{id}","inputGetUrl":"https://store.example/{id}.jpg","outputPutUrls":{{"scene.sog":"https://store.example/{id}.sog"}}}}"#
+            )
+        })
+        .collect();
+    format!(
+        r#"{{"type":"taskAssign","tenant":"kommerz","jobId":"{job_id}","attempt":1,"task":"photo-splat-layers@1","slot":"light","payload":{{"sha256":"{runner_sha}","getUrl":"https://r2.example/runner"}},"weights":[],"items":[{}],"budget":{{"memoryMb":{memory_mb},"maxSeconds":600}},"purgeAfter":true}}"#,
+        items.join(",")
+    )
+}
+
+fn register_with_slots(render: u32, light: u32) -> RegisterMessage {
+    let mut r = test_register();
+    r.capabilities.slots = Some(crate::protocol::Slots { render, light });
+    r.capabilities.gpu_compute = Some(crate::protocol::GpuCompute::Mps);
+    r
+}
+
+/// A runner that checks the contract (frame on stdin, cwd is the working
+/// folder, contract variables set, no shell secrets) and reports two items.
+#[cfg(unix)]
+const CONTRACT_TASK_RUNNER: &str = r#"#!/bin/sh
+fail() { echo "{\"type\":\"error\",\"kind\":\"internal\",\"message\":\"$1\"}"; exit 1; }
+read -r frame
+case "$frame" in *'"type":"taskAssign"'*) ;; *) fail "no taskAssign on stdin" ;; esac
+[ "$(cd "$DECENT_TASK_WORKDIR" && pwd -P)" = "$(pwd -P)" ] || fail "cwd is not the working folder"
+[ "$DECENT_GPU_COMPUTE" = "mps" ] || fail "DECENT_GPU_COMPUTE"
+[ -n "$DECENT_MEMORY_MB" ] || fail "DECENT_MEMORY_MB"
+[ -d "$TMPDIR" ] || fail "TMPDIR"
+[ -z "$WORKER_TOKEN" ] || fail "a shell secret reached the task"
+echo '{"type":"progress","itemsDone":0,"itemsTotal":2}'
+echo 'a line outside the contract'
+echo '{"type":"item","id":"p1","ok":true,"ms":3}'
+echo '{"type":"progress","itemsDone":1,"itemsTotal":2}'
+echo '{"type":"item","id":"p2","ok":false,"error":"bad photo"}'
+echo '{"type":"progress","itemsDone":2,"itemsTotal":2}'
+echo '{"type":"done","wallMs":7}'
+"#;
+
+async fn close_and_join(
+    mut ws: WebSocketStream<TcpStream>,
+    client: tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    ws.close(None).await.ok();
+    while let Some(Ok(_)) = ws.next().await {}
+    client.await.unwrap().expect("clean exit");
+}
+
+/// The release check of P3: a render and a model task run at the same time
+/// on one node, each reports its own terminal frame, and the heartbeat says
+/// both slots are busy meanwhile.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_render_and_a_task_run_side_by_side() {
+    let pid = std::process::id();
+    let render_sha = format!("test-slots-render-{pid}");
+    let render_dir = seed_fake_payload(
+        &render_sha,
+        r#"#!/bin/sh
+sleep 2
+echo '{"type":"done","outputSizeInBytes":1,"wallTimeMs":2000}'
+"#,
+    );
+    let task_sha = test_sha("slots-task");
+    let task_dir = seed_fake_task_runner(&task_sha, CONTRACT_TASK_RUNNER);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = long_config(port);
+    let register = register_with_slots(1, 1);
+    let (obs, mut status_rx, _log_rx) =
+        Observability::channels(crate::status::SupervisorStatus::default());
+    obs.set_allow_real_jobs(true);
+    let obs2 = obs.clone();
+    let client =
+        tokio::spawn(async move { run(&config, &register, &obs2, never_shutdown()).await });
+    let (mut ws, _uri) = accept_ws(&listener).await;
+    let reg: serde_json::Value = serde_json::from_str(&next_text(&mut ws).await).unwrap();
+    assert_eq!(
+        reg["capabilities"]["slots"],
+        serde_json::json!({"render": 1, "light": 1})
+    );
+
+    let render_job = format!("job-slots-render-{pid}");
+    let task_job = format!("job-slots-task-{pid}");
+    ws.send(Message::Text(Utf8Bytes::from(job_assign_json(
+        &render_job,
+        &render_sha,
+    ))))
+    .await
+    .unwrap();
+    ws.send(Message::Text(Utf8Bytes::from(task_assign_json(
+        &task_job,
+        &task_sha,
+        &["p1", "p2"],
+        1000,
+    ))))
+    .await
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut others = Vec::new();
+    let task_done = next_text_before(&mut ws, "taskComplete", deadline, &mut others).await;
+    // The render (2 s) is still running when the task (instant) finishes.
+    assert!(
+        !others.iter().any(|f| f["type"] == "jobComplete"),
+        "the task must not wait for the render: {others:?}"
+    );
+    let render_done = next_text_before(&mut ws, "jobComplete", deadline, &mut others).await;
+
+    assert_eq!(task_done["jobId"], task_job.as_str());
+    assert_eq!(task_done["attempt"], 1);
+    assert_eq!(
+        task_done["items"],
+        serde_json::json!([
+            {"id": "p1", "ok": true},
+            {"id": "p2", "ok": false, "error": "bad photo"}
+        ])
+    );
+    assert_eq!(
+        task_done["metrics"],
+        serde_json::json!({"wallMs": 7, "itemsDone": 1})
+    );
+    assert_eq!(render_done["jobId"], render_job.as_str());
+
+    let accepted: Vec<&str> = others
+        .iter()
+        .filter(|f| f["type"] == "jobAccepted")
+        .filter_map(|f| f["jobId"].as_str())
+        .collect();
+    assert_eq!(accepted, [render_job.as_str(), task_job.as_str()]);
+    let progress: Vec<u64> = others
+        .iter()
+        .filter(|f| f["type"] == "jobProgress" && f["jobId"] == task_job.as_str())
+        .filter_map(|f| f["itemsSoFar"].as_u64())
+        .collect();
+    assert_eq!(progress, [0, 1, 2]);
+    assert!(
+        others.iter().any(|f| f["type"] == "heartbeat"
+            && f["busy"] == serde_json::json!({"render": 1, "light": 0})),
+        "the render alone keeps its slot busy after the task: {others:?}"
+    );
+    assert!(others
+        .iter()
+        .filter(|f| f["type"] == "heartbeat")
+        .all(|f| f["lightAvailable"] == true && f["available"] == true));
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        status_rx.wait_for(|s| {
+            s.current_job.is_none() && s.current_task.is_none() && s.jobs_completed == 2
+        }),
+    )
+    .await
+    .expect("status shows both slots idle")
+    .unwrap();
+    assert!(
+        job_workdirs(&task_job).is_empty(),
+        "the task's working folder was purged"
+    );
+
+    close_and_join(ws, client).await;
+    let _ = std::fs::remove_dir_all(render_dir);
+    let _ = std::fs::remove_dir_all(task_dir);
+}
+
+/// Busy slots are visible while both run (a separate, slower pair so the
+/// heartbeat surely lands while both are busy).
+#[cfg(unix)]
+#[tokio::test]
+async fn the_heartbeat_counts_both_busy_slots() {
+    let pid = std::process::id();
+    let render_sha = format!("test-busy-render-{pid}");
+    let render_dir = seed_fake_payload(
+        &render_sha,
+        "#!/bin/sh\nsleep 1\necho '{\"type\":\"done\",\"outputSizeInBytes\":1,\"wallTimeMs\":1}'\n",
+    );
+    let task_sha = test_sha("busy-task");
+    let task_dir = seed_fake_task_runner(
+        &task_sha,
+        "#!/bin/sh\nread -r f\nsleep 1\necho '{\"type\":\"item\",\"id\":\"p1\",\"ok\":true}'\necho '{\"type\":\"done\",\"wallMs\":1}'\n",
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = long_config(port);
+    let register = register_with_slots(1, 1);
+    let obs = Observability::default();
+    obs.set_allow_real_jobs(true);
+    let obs2 = obs.clone();
+    let client =
+        tokio::spawn(async move { run(&config, &register, &obs2, never_shutdown()).await });
+    let (mut ws, _uri) = accept_ws(&listener).await;
+    let _ = next_text(&mut ws).await;
+    let task_job = format!("job-busy-task-{pid}");
+    ws.send(Message::Text(Utf8Bytes::from(job_assign_json(
+        &format!("job-busy-render-{pid}"),
+        &render_sha,
+    ))))
+    .await
+    .unwrap();
+    ws.send(Message::Text(Utf8Bytes::from(task_assign_json(
+        &task_job,
+        &task_sha,
+        &["p1"],
+        1000,
+    ))))
+    .await
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut others = Vec::new();
+    next_text_before(&mut ws, "taskComplete", deadline, &mut others).await;
+    let both: Vec<_> = others
+        .iter()
+        .filter(|f| {
+            f["type"] == "heartbeat" && f["busy"] == serde_json::json!({"render": 1, "light": 1})
+        })
+        .collect();
+    assert!(!both.is_empty(), "{others:?}");
+    assert!(both.iter().all(|h| h["currentJobCount"] == 2));
+    // Both take about a second; the render may well have finished first.
+    if !others.iter().any(|f| f["type"] == "jobComplete") {
+        next_text_before(&mut ws, "jobComplete", deadline, &mut others).await;
+    }
+    close_and_join(ws, client).await;
+    let _ = std::fs::remove_dir_all(render_dir);
+    let _ = std::fs::remove_dir_all(task_dir);
+}
+
+/// A Mac whose Chrome cannot start (nobody logged in, for example) refuses
+/// renders but still runs model tasks, and says so: available false,
+/// lightAvailable true.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_chrome_block_stops_renders_but_not_tasks() {
+    crate::browser_health::mark_blocked(
+        "Failed to launch the browser process!",
+        std::time::Instant::now(),
+    );
+    let pid = std::process::id();
+    let task_sha = test_sha("blocked-task");
+    let task_dir = seed_fake_task_runner(&task_sha, CONTRACT_TASK_RUNNER);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = long_config(port);
+    let register = register_with_slots(1, 1);
+    let obs = Observability::default();
+    obs.set_allow_real_jobs(true);
+    let obs2 = obs.clone();
+    let client =
+        tokio::spawn(async move { run(&config, &register, &obs2, never_shutdown()).await });
+    let (mut ws, _uri) = accept_ws(&listener).await;
+    let _ = next_text(&mut ws).await;
+
+    let render_job = format!("job-blocked-render-{pid}");
+    let task_job = format!("job-blocked-task-{pid}");
+    ws.send(Message::Text(Utf8Bytes::from(job_assign_json(
+        &render_job,
+        "p",
+    ))))
+    .await
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut others = Vec::new();
+    let refused = next_text_before(&mut ws, "jobRejected", deadline, &mut others).await;
+    assert_eq!(refused["jobId"], render_job.as_str());
+    ws.send(Message::Text(Utf8Bytes::from(task_assign_json(
+        &task_job,
+        &task_sha,
+        &["p1", "p2"],
+        1000,
+    ))))
+    .await
+    .unwrap();
+    let done = next_text_before(&mut ws, "taskComplete", deadline, &mut others).await;
+    assert_eq!(done["metrics"]["itemsDone"], 1);
+    let hb = next_text_before(&mut ws, "heartbeat", deadline, &mut others).await;
+    crate::browser_health::clear();
+    // The first readiness heartbeat goes out right after register, before
+    // the periodic one: dispatch learns at once that renders are off here.
+    let first_hb = others
+        .iter()
+        .find(|f| f["type"] == "heartbeat")
+        .unwrap_or(&hb);
+    assert_eq!(first_hb["available"], false);
+    assert_eq!(hb["available"], false);
+    assert_eq!(hb["lightAvailable"], true);
+    assert!(
+        !others
+            .iter()
+            .any(|f| f["type"] == "jobAccepted" && f["jobId"] == render_job.as_str()),
+        "{others:?}"
+    );
+    close_and_join(ws, client).await;
+    let _ = std::fs::remove_dir_all(task_dir);
+}
+
+/// A canceled task is torn down and acknowledged like a canceled render:
+/// no taskComplete, no jobFailed, one jobCanceledAck after teardown.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_canceled_task_is_torn_down_and_acknowledged() {
+    let _serial = crate::tests_support::PROCESS_TREE_TESTS.lock().await;
+    let pid = std::process::id();
+    let task_sha = test_sha("cancel-task");
+    let task_dir = seed_fake_task_runner(
+        &task_sha,
+        "#!/bin/sh\nread -r f\necho '{\"type\":\"item\",\"id\":\"p1\",\"ok\":true}'\nexec sleep 60\n",
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = long_config(port);
+    let register = register_with_slots(1, 1);
+    let (obs, mut status_rx, _log_rx) =
+        Observability::channels(crate::status::SupervisorStatus::default());
+    obs.set_allow_real_jobs(true);
+    let obs2 = obs.clone();
+    let client =
+        tokio::spawn(async move { run(&config, &register, &obs2, never_shutdown()).await });
+    let (mut ws, _uri) = accept_ws(&listener).await;
+    let _ = next_text(&mut ws).await;
+    let task_job = format!("job-cancel-task-{pid}");
+    ws.send(Message::Text(Utf8Bytes::from(task_assign_json(
+        &task_job,
+        &task_sha,
+        &["p1", "p2"],
+        1000,
+    ))))
+    .await
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut others = Vec::new();
+    next_text_before(&mut ws, "jobAccepted", deadline, &mut others).await;
+    // Wait until the runner is up (the working folder exists).
+    let t = Instant::now();
+    while job_workdirs(&task_job).is_empty() && t.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    ws.send(Message::Text(Utf8Bytes::from(format!(
+        r#"{{"type":"cancel","tenant":"kommerz","jobId":"{task_job}"}}"#
+    ))))
+    .await
+    .unwrap();
+    let ack = next_text_before(&mut ws, "jobCanceledAck", deadline, &mut others).await;
+    assert_eq!(ack["jobId"], task_job.as_str());
+    assert_eq!(ack["attempt"], 1);
+    assert!(
+        !others
+            .iter()
+            .any(|f| f["type"] == "taskComplete" || f["type"] == "jobFailed"),
+        "a canceled task reports nothing else: {others:?}"
+    );
+    assert!(job_workdirs(&task_job).is_empty(), "purged before the ack");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        status_rx.wait_for(|s| s.current_task.is_none() && s.jobs_canceled == 1),
+    )
+    .await
+    .expect("status shows the cancel")
+    .unwrap();
+    close_and_join(ws, client).await;
+    let _ = std::fs::remove_dir_all(task_dir);
+}
+
+/// Refusals are immediate jobRejected frames: a node without a light slot,
+/// a busy light slot, a budget over the node's allowance.
+#[cfg(unix)]
+#[tokio::test]
+async fn tasks_are_refused_when_the_node_cannot_take_them() {
+    let pid = std::process::id();
+    let task_sha = test_sha("refuse-task");
+    let task_dir = seed_fake_task_runner(&task_sha, "#!/bin/sh\nread -r f\nexec sleep 30\n");
+
+    // 1. No light slot (an older register shape: slots absent).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = long_config(port);
+    let obs = Observability::default();
+    obs.set_allow_real_jobs(true);
+    let obs2 = obs.clone();
+    let client =
+        tokio::spawn(async move { run(&config, &test_register(), &obs2, never_shutdown()).await });
+    let (mut ws, _uri) = accept_ws(&listener).await;
+    let _ = next_text(&mut ws).await;
+    ws.send(Message::Text(Utf8Bytes::from(task_assign_json(
+        "job-noslot",
+        &task_sha,
+        &["p1"],
+        1000,
+    ))))
+    .await
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut others = Vec::new();
+    let r = next_text_before(&mut ws, "jobRejected", deadline, &mut others).await;
+    assert_eq!(r["jobId"], "job-noslot");
+    assert_eq!(r["reason"], "not-accepting");
+    assert!(others
+        .iter()
+        .filter(|f| f["type"] == "heartbeat")
+        .all(|h| h.get("lightAvailable").is_none()));
+    close_and_join(ws, client).await;
+
+    // 2. Busy light slot, and 3. a budget over the allowance.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = long_config(port);
+    let obs = Observability::default();
+    obs.set_allow_real_jobs(true);
+    let obs2 = obs.clone();
+    let client = tokio::spawn(async move {
+        run(&config, &register_with_slots(1, 1), &obs2, never_shutdown()).await
+    });
+    let (mut ws, _uri) = accept_ws(&listener).await;
+    let _ = next_text(&mut ws).await;
+    let first = format!("job-first-{pid}");
+    ws.send(Message::Text(Utf8Bytes::from(task_assign_json(
+        &first,
+        &task_sha,
+        &["p1"],
+        1000,
+    ))))
+    .await
+    .unwrap();
+    let mut others = Vec::new();
+    next_text_before(&mut ws, "jobAccepted", deadline, &mut others).await;
+    ws.send(Message::Text(Utf8Bytes::from(task_assign_json(
+        "job-second",
+        &task_sha,
+        &["p1"],
+        1000,
+    ))))
+    .await
+    .unwrap();
+    let busy = next_text_before(&mut ws, "jobRejected", deadline, &mut others).await;
+    assert_eq!(busy["jobId"], "job-second");
+    assert_eq!(busy["reason"], "busy");
+    ws.send(Message::Text(Utf8Bytes::from(task_assign_json(
+        "job-huge",
+        &task_sha,
+        &["p1"],
+        1_000_000,
+    ))))
+    .await
+    .unwrap();
+    let huge = next_text_before(&mut ws, "jobRejected", deadline, &mut others).await;
+    assert_eq!(huge["jobId"], "job-huge");
+    assert_eq!(huge["reason"], "not-accepting");
+    // Closing drains the running task: its runner is stopped and purged.
+    close_and_join(ws, client).await;
+    assert!(job_workdirs(&first).is_empty());
+    let _ = std::fs::remove_dir_all(task_dir);
+}
+
+/// The 2026-12-10 logout witness: when a render hands its job back because
+/// Chrome could not start, dispatch hears "not available" BEFORE the
+/// rejection, so it does not offer the job straight back.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_hand_back_is_preceded_by_a_not_ready_heartbeat() {
+    let _serial = crate::tests_support::PROCESS_TREE_TESTS.lock().await;
+    crate::browser_health::clear();
+    let pid = std::process::id();
+    let sha = format!("test-handback-order-{pid}");
+    let dir = seed_fake_payload(
+        &sha,
+        r#"#!/bin/sh
+echo '{"type":"error","message":"Chrome could not be started on this machine: Failed to launch the browser process!","kind":"browser-launch"}'
+exit 1
+"#,
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut config = long_config(port);
+    // Periodic heartbeats far apart: only the readiness heartbeat can land.
+    config.heartbeat_interval = Duration::from_secs(60);
+    let obs = Observability::default();
+    obs.set_allow_real_jobs(true);
+    let obs2 = obs.clone();
+    let client =
+        tokio::spawn(async move { run(&config, &test_register(), &obs2, never_shutdown()).await });
+    let (mut ws, _uri) = accept_ws(&listener).await;
+    let _ = next_text(&mut ws).await;
+    let job = format!("job-handback-order-{pid}");
+    ws.send(Message::Text(Utf8Bytes::from(job_assign_json(&job, &sha))))
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut others = Vec::new();
+    let rejected = next_text_before(&mut ws, "jobRejected", deadline, &mut others).await;
+    crate::browser_health::clear();
+    assert_eq!(rejected["jobId"], job.as_str());
+    let hb = others
+        .iter()
+        .find(|f| f["type"] == "heartbeat")
+        .unwrap_or_else(|| panic!("no heartbeat before the hand-back: {others:?}"));
+    assert_eq!(hb["available"], false);
+    close_and_join(ws, client).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The memory guard: a task over its budget is stopped and reported as out
+/// of memory (macOS: the footprint of the task's process group).
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn the_memory_guard_stops_a_task_over_its_budget() {
+    let _serial = crate::tests_support::PROCESS_TREE_TESTS.lock().await;
+    let task_sha = test_sha("memory-task");
+    let task_dir = seed_fake_task_runner(
+        &task_sha,
+        "#!/bin/sh\nread -r f\nexec /usr/bin/perl -e '$x = \"a\" x 200_000_000; sleep 30'\n",
+    );
+    let assign: crate::protocol::TaskAssignMessage =
+        serde_json::from_str(&task_assign_json("job-memory", &task_sha, &["p1"], 16)).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_cancel, cancel_rx) = tokio::sync::oneshot::channel();
+    let mut limits = crate::task_job::TaskLimits::for_node(crate::protocol::GpuCompute::Mps);
+    limits.sample_interval = Duration::from_millis(100);
+    // The limit is then twice the 16 MB budget, not half this Mac's memory.
+    limits.physical_memory = None;
+    let started = Instant::now();
+    let outcome = crate::task_job::run_task(assign, cancel_rx, tx, limits).await;
+    assert_eq!(outcome, JobOutcome::Failed);
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "stopped by the guard, not the sleep"
+    );
+    match rx.recv().await.unwrap() {
+        WorkerMessage::JobFailed(f) => {
+            assert!(f.reason.starts_with("out of memory"), "{}", f.reason)
+        }
+        other => panic!("expected jobFailed, got {other:?}"),
+    }
+    assert!(job_workdirs("job-memory").is_empty());
+    let _ = std::fs::remove_dir_all(task_dir);
+}

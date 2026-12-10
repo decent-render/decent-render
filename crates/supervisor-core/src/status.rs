@@ -78,6 +78,11 @@ pub struct SupervisorStatus {
     pub dispatch_url: Option<String>,
     pub node_identity: Option<NodeIdentity>,
     pub current_job: Option<JobStatus>,
+    /// The model task in the light slot (0.1.0), beside `current_job`.
+    /// `tier` holds the task name (for example `photo-splat-layers@1`).
+    pub current_task: Option<JobStatus>,
+    /// Slots this node offers (render, light), from its register frame.
+    pub slots: Option<(u32, u32)>,
     pub jobs_completed: u64,
     pub jobs_failed: u64,
     pub jobs_canceled: u64,
@@ -112,6 +117,8 @@ impl Default for SupervisorStatus {
             dispatch_url: None,
             node_identity: None,
             current_job: None,
+            current_task: None,
+            slots: None,
             jobs_completed: 0,
             jobs_failed: 0,
             jobs_canceled: 0,

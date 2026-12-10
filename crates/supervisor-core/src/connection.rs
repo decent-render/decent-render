@@ -27,7 +27,7 @@ use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 
 use crate::protocol::{
     HeartbeatMessage, JobAcceptedMessage, JobCanceledAckMessage, JobRejectedMessage,
-    RegisterMessage, RejectReason, ServerMessage, WorkerMessage,
+    NotReadyReason, RegisterMessage, RejectReason, ServerMessage, SlotCounts, WorkerMessage,
 };
 use crate::runner::{run_job, InFlightJob, JobOutcome};
 use crate::status::{ConnectionState, JobPhase, JobStatus, LogLine, Observability};
@@ -259,6 +259,7 @@ impl CanceledJob {
 /// block and the last self-test into the status (one log line per change).
 fn browser_health_tick(obs: &Observability) {
     use crate::browser_health as bh;
+    bh::watch_session(Instant::now(), || !crate::mac_session::nobody_logged_in());
     if let Some(runtime) = bh::claim_due_check(Instant::now()) {
         match runtime {
             Some(runtime) => {
@@ -298,7 +299,7 @@ fn browser_health_tick(obs: &Observability) {
     match changed {
         Some((_, Some(reason))) if reason == bh::CHECKING_REASON => {}
         Some((_, Some(reason))) => obs.log(LogLine::warn(format!(
-            "Not taking jobs: Chrome can't start on this Mac ({reason})"
+            "Not taking renders: Chrome can't start on this Mac ({reason})"
         ))),
         Some((true, None)) => obs.log(LogLine::info(
             "This Mac can render — taking jobs".to_string(),
@@ -450,6 +451,11 @@ impl AutoUpgradeGate {
 /// node idle while a render runs, and remove the busy rejection that
 /// protects it. Attempt equality is `Option<u32>` equality: a frame WITHOUT
 /// an attempt matches only an in-flight job WITHOUT an attempt.
+/// The (job id, attempt) pair of a slot's job, for [`frame_is_for`].
+fn pair_of(slot: &Option<InFlightJob>) -> Option<(&str, Option<u32>)> {
+    slot.as_ref().map(|j| (j.job_id.as_str(), j.attempt))
+}
+
 fn frame_is_for(
     in_flight: Option<(&str, Option<u32>)>,
     job_id: &str,
@@ -461,6 +467,66 @@ fn frame_is_for(
         }
         None => false,
     }
+}
+
+/// The largest memory budget this node accepts for one model task: half
+/// the Mac's memory (an 8 GB Mac: 4096 MB, above the photo-to-splat task's
+/// measured 3.1 GB peak), or `DECENT_LIGHT_MEMORY_MB`. The task's own
+/// budget is then enforced by the memory guard (`task_job`).
+fn light_memory_allowance_mb() -> u64 {
+    if let Some(mb) = std::env::var("DECENT_LIGHT_MEMORY_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        return mb;
+    }
+    crate::capabilities::physical_memory_bytes()
+        .map(|b| b / (2 * 1024 * 1024))
+        .unwrap_or(0)
+}
+
+/// What a heartbeat says about readiness; a change is sent at once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Readiness {
+    /// Renders (unchanged meaning, and all an older dispatch reads).
+    available: bool,
+    not_ready_reason: Option<NotReadyReason>,
+    /// Model tasks (0.1.0); `None` on a node without a light slot.
+    light_available: Option<bool>,
+}
+
+/// SLOTS (0.1.0): renders need the switches on, Chrome able to start and a
+/// render slot; model tasks need the switches on and a light slot. A Mac at
+/// the login window cannot render but can still run a model task (measured
+/// on Mac-min-1, 2026-12-10). The dashboard switch is dispatch's own state.
+fn readiness(obs: &Observability, slots: crate::protocol::Slots) -> Readiness {
+    let not_ready_reason = crate::browser_health::not_ready_reason(obs.locally_paused());
+    Readiness {
+        available: slots.render > 0 && not_ready_reason.is_none(),
+        not_ready_reason,
+        light_available: (slots.light > 0).then(|| !obs.locally_paused()),
+    }
+}
+
+fn heartbeat_message(
+    register: &RegisterMessage,
+    current_job_count: u32,
+    busy: SlotCounts,
+    readiness: &Readiness,
+) -> WorkerMessage {
+    WorkerMessage::Heartbeat(HeartbeatMessage {
+        tenant: register.tenant.clone(),
+        current_job_count,
+        // Paused here, or Chrome cannot start (CHROME HEALTH): either way
+        // dispatch must not choose this node for a render.
+        available: Some(readiness.available),
+        // And why, so the Macs page can say it (2026-12-09).
+        not_ready_reason: readiness.not_ready_reason,
+        // Older nodes sent neither; a node without a light slot still
+        // reports its busy render slot.
+        busy: Some(busy),
+        light_available: readiness.light_available,
+    })
 }
 
 /// One connect-serve-disconnect session, ending in a [`Disconnect`].
@@ -744,10 +810,49 @@ async fn run_session(
     let emit = |obs: &Observability, frame: &WorkerMessage| match frame {
         WorkerMessage::JobProgress(p) => {
             obs.update_status(|s| {
-                if let Some(job) = &mut s.current_job {
+                if let Some(task) = s.current_task.as_mut().filter(|t| t.id == p.job_id) {
+                    task.progress = p.progress;
+                } else if let Some(job) = &mut s.current_job {
                     job.progress = p.progress;
                 }
             });
+        }
+        WorkerMessage::TaskComplete(c) => {
+            obs.update_status(|s| {
+                if s.current_task.as_ref().is_some_and(|t| t.id == c.job_id) {
+                    s.current_task = None;
+                }
+                s.jobs_completed += 1;
+            });
+            obs.log(LogLine::info(format!(
+                "Task {} complete: {} of {} items",
+                c.job_id,
+                c.metrics.items_done,
+                c.items.len()
+            )));
+        }
+        WorkerMessage::JobFailed(f)
+            if obs
+                .borrow_status()
+                .current_task
+                .as_ref()
+                .is_some_and(|t| t.id == f.job_id) =>
+        {
+            obs.update_status(|s| {
+                if s.current_task
+                    .as_ref()
+                    .is_some_and(|t| t.phase == JobPhase::Canceled)
+                {
+                    s.jobs_canceled += 1;
+                } else {
+                    s.jobs_failed += 1;
+                }
+                s.current_task = None;
+            });
+            obs.log(LogLine::warn(format!(
+                "Task {} failed: {}",
+                f.job_id, f.reason
+            )));
         }
         WorkerMessage::JobComplete(c) => {
             obs.update_status(|s| {
@@ -888,10 +993,38 @@ async fn run_session(
     let mut heartbeats_sent = 0u32;
     let (worker_tx, mut worker_rx) = tokio::sync::mpsc::unbounded_channel::<WorkerMessage>();
     let mut in_flight: Option<InFlightJob> = None;
-    // F4: the dispatch-canceled job being torn down (tenant + pair + the
-    // teardownMs zero point), replacing the old (String, Option<u32>) slot.
+    // SLOTS (0.1.0): the model task in the light slot, beside the render in
+    // `in_flight`. Same record and the same completion guarantee: every
+    // exit path cancels and awaits it (drain_in_flight_jobs).
+    let mut in_flight_task: Option<InFlightJob> = None;
+    let slots = register
+        .capabilities
+        .slots
+        .unwrap_or(crate::protocol::Slots {
+            render: 1,
+            light: 0,
+        });
+    obs.update_status(|s| s.slots = Some((slots.render, slots.light)));
+    let task_limits = crate::task_job::TaskLimits::for_node(
+        register
+            .capabilities
+            .gpu_compute
+            .unwrap_or(crate::protocol::GpuCompute::None),
+    );
+    // F4: the dispatch-canceled jobs being torn down (tenant + pair + the
+    // teardownMs zero point). A list since 0.1.0: a render and a task can
+    // be canceled at once, and each terminal frame must find its record.
     // Same clearing semantics as before — see CanceledJob.
-    let mut canceled_job: Option<CanceledJob> = None;
+    let mut canceled_jobs: Vec<CanceledJob> = Vec::new();
+    // What the last heartbeat said about readiness. A change is sent at
+    // once (the 2026-12-10 logout witness: a node that blocked waited for
+    // its next periodic heartbeat, and dispatch re-offered the job six
+    // times in 13 s). Starts at what dispatch assumes after a register.
+    let mut last_readiness = Readiness {
+        available: true,
+        not_ready_reason: None,
+        light_available: (slots.light > 0).then_some(true),
+    };
     // F4: the terminal-frame-suppressed cancel whose suppression branch is
     // currently executing — `canceled_job` is cleared BEFORE that branch
     // runs (the guard consumed it), so the record is handed over here for
@@ -931,11 +1064,22 @@ async fn run_session(
     // construction: TERM-grace(10s) + KILL + wait + sweep are all bounded.
     async fn drain_in_flight_jobs(
         in_flight: &mut Option<InFlightJob>,
+        in_flight_task: &mut Option<InFlightJob>,
         draining: &mut Vec<InFlightJob>,
         pending_cancel_acks: &mut Vec<JobCanceledAckMessage>,
     ) {
-        if let Some(mut job) = in_flight.take() {
+        // Signal both slots first, so the render and the task tear down
+        // side by side rather than one after the other.
+        for job in [in_flight.as_mut(), in_flight_task.as_mut()]
+            .into_iter()
+            .flatten()
+        {
             let _ = job.cancel.take().map(|tx| tx.send(()));
+        }
+        for job in [in_flight.take(), in_flight_task.take()]
+            .into_iter()
+            .flatten()
+        {
             // The job already had its chance to report; the socket is gone.
             // F4: capture the ack context before the await moves the handle.
             let acked_job = drained_ack_context(&job);
@@ -977,8 +1121,32 @@ async fn run_session(
         // assignPendingJobs already requeues on timeout), so a transient
         // nonzero count is safe; permanent idleness is impossible because
         // teardowns always complete (drain awaits them).
-        let current_job_count =
-            u32::from(in_flight.is_some()) + u32::try_from(draining.len()).unwrap_or(u32::MAX);
+        let current_job_count = u32::from(in_flight.is_some())
+            + u32::from(in_flight_task.is_some())
+            + u32::try_from(draining.len()).unwrap_or(u32::MAX);
+        let busy = SlotCounts {
+            render: u32::from(in_flight.is_some()),
+            light: u32::from(in_flight_task.is_some()),
+        };
+        // A readiness change goes out at once, ahead of anything else.
+        {
+            let now = readiness(obs, slots);
+            if now != last_readiness {
+                let msg = heartbeat_message(register, current_job_count, busy, &now);
+                if sink.send(Message::Text(send(msg))).await.is_err() {
+                    obs.update_status(|s| s.connection = ConnectionState::Disconnected);
+                    drain_in_flight_jobs(
+                        &mut in_flight,
+                        &mut in_flight_task,
+                        &mut draining,
+                        pending_cancel_acks,
+                    )
+                    .await;
+                    return Ok(Disconnect::Abnormal);
+                }
+                last_readiness = now;
+            }
+        }
         tokio::select! {
             // If the quiet-period timer and a jobAssign arrive together, close
             // first. No acceptance was sent, so dispatch simply retains/requeues
@@ -1004,7 +1172,7 @@ async fn run_session(
                 obs.log(LogLine::info("Connection closed"));
                 // Close the socket FIRST so dispatch can requeue immediately;
                 // then finish killing what we started before returning.
-                drain_in_flight_jobs(&mut in_flight, &mut draining, pending_cancel_acks).await;
+                drain_in_flight_jobs(&mut in_flight, &mut in_flight_task, &mut draining, pending_cancel_acks).await;
                 return Ok(Disconnect::Shutdown);
             }
             _ = availability_tick.tick() => {
@@ -1016,11 +1184,14 @@ async fn run_session(
                     obs.log(LogLine::info("This Mac was asleep — reconnecting".to_string()));
                     sink.send(Message::Close(None)).await.ok();
                     obs.update_status(|s| s.connection = ConnectionState::Disconnected);
-                    drain_in_flight_jobs(&mut in_flight, &mut draining, pending_cancel_acks).await;
+                    drain_in_flight_jobs(&mut in_flight, &mut in_flight_task, &mut draining, pending_cancel_acks).await;
                     return Ok(Disconnect::Abnormal);
                 }
                 browser_health_tick(obs);
-                match (obs.is_available(), available_keep_awake.is_some()) {
+                // A Mac that can still run model tasks stays awake too.
+                let takes_work = obs.is_available()
+                    || (slots.light > 0 && !obs.locally_paused() && !obs.dashboard_paused());
+                match (takes_work, available_keep_awake.is_some()) {
                     (true, false) => {
                         available_keep_awake = Some(crate::keepawake::AvailableKeepAwake::acquire());
                     }
@@ -1030,6 +1201,7 @@ async fn run_session(
             }
             _ = auto_upgrade_tick.tick(), if config.auto_upgrade.is_some() => {
                 let idle = in_flight.is_none()
+                    && in_flight_task.is_none()
                     && draining.iter().all(|job| job.handle.is_finished());
                 let now = Instant::now();
                 auto_upgrade_gate.observe(obs.auto_upgrade_enabled(), idle, now);
@@ -1043,7 +1215,7 @@ async fn run_session(
                     // `idle` proved no live job; completed cancel teardowns may
                     // still have owned handles in the Vec, so join them before
                     // handing package-manager work to the caller.
-                    drain_in_flight_jobs(&mut in_flight, &mut draining, pending_cancel_acks).await;
+                    drain_in_flight_jobs(&mut in_flight, &mut in_flight_task, &mut draining, pending_cancel_acks).await;
                     return Ok(Disconnect::AutoUpgrade(version));
                 }
             }
@@ -1077,25 +1249,15 @@ async fn run_session(
                 }
                 // One read: `available` and the reason must agree (a heartbeat saying
                 // "not available" without a reason would show the Mac as ready).
-                let not_ready_reason = crate::browser_health::not_ready_reason(obs.locally_paused());
-                let msg = WorkerMessage::Heartbeat(HeartbeatMessage {
-                    tenant: register.tenant.clone(),
-                    current_job_count,
-                    // Paused here, or Chrome cannot start (CHROME HEALTH):
-                    // either way dispatch must not choose this node.
-                    available: Some(not_ready_reason.is_none()),
-                    // And why, so the Macs page can say it (2026-12-09).
-                    not_ready_reason,
-                    // Slots per class arrive with the light slot (0.1.0, P3).
-                    busy: None,
-                    light_available: None,
-                });
+                let now = readiness(obs, slots);
+                let msg = heartbeat_message(register, current_job_count, busy, &now);
+                last_readiness = now;
                 if sink.send(Message::Text(send(msg))).await.is_err() {
                     // PACKET 5: the socket died with a job still in flight —
                     // cancel and drain it BEFORE returning, or the render tree
                     // is stranded live on the operator machine.
                     obs.update_status(|s| s.connection = ConnectionState::Disconnected);
-                    drain_in_flight_jobs(&mut in_flight, &mut draining, pending_cancel_acks).await;
+                    drain_in_flight_jobs(&mut in_flight, &mut in_flight_task, &mut draining, pending_cancel_acks).await;
                     return Ok(Disconnect::Abnormal);
                 }
                 heartbeats_sent += 1;
@@ -1105,7 +1267,7 @@ async fn run_session(
                         obs.log(LogLine::info("Heartbeat limit reached — closing"));
                         sink.send(Message::Close(None)).await.ok();
                         obs.update_status(|s| s.connection = ConnectionState::Disconnected);
-                        drain_in_flight_jobs(&mut in_flight, &mut draining, pending_cancel_acks).await;
+                        drain_in_flight_jobs(&mut in_flight, &mut in_flight_task, &mut draining, pending_cancel_acks).await;
                         return Ok(Disconnect::HeartbeatLimit);
                     }
                 }
@@ -1118,6 +1280,7 @@ async fn run_session(
                         Some((c.job_id.as_str(), c.attempt))
                     }
                     WorkerMessage::JobFailed(f) => Some((f.job_id.as_str(), f.attempt)),
+                    WorkerMessage::TaskComplete(c) => Some((c.job_id.as_str(), c.attempt)),
                     // CHROME HEALTH: run_job hands a started job back with
                     // jobRejected. Only that one is terminal: the loop's own
                     // refusals are for jobs that never became in-flight,
@@ -1149,31 +1312,23 @@ async fn run_session(
                 //   rendering) and confuse the job's terminal state.
                 //
                 // The workdir purge happened in the runner regardless.
+                let is_canceled = |id: &str, attempt: Option<u32>| {
+                    canceled_jobs
+                        .iter()
+                        .any(|c| frame_is_for(Some(c.pair()), id, attempt))
+                };
                 let suppress_after_cancel = match &msg {
-                    WorkerMessage::JobFailed(f) => frame_is_for(
-                        canceled_job.as_ref().map(CanceledJob::pair),
-                        f.job_id.as_str(),
-                        f.attempt,
-                    ),
-                    WorkerMessage::JobComplete(c) => frame_is_for(
-                        canceled_job.as_ref().map(CanceledJob::pair),
-                        c.job_id.as_str(),
-                        c.attempt,
-                    ),
+                    WorkerMessage::JobFailed(f) => is_canceled(f.job_id.as_str(), f.attempt),
+                    WorkerMessage::JobComplete(c) => is_canceled(c.job_id.as_str(), c.attempt),
+                    WorkerMessage::TaskComplete(c) => is_canceled(c.job_id.as_str(), c.attempt),
                     // A hand-back racing a cancel is the cancel's outcome.
-                    WorkerMessage::JobRejected(r) => frame_is_for(
-                        canceled_job.as_ref().map(CanceledJob::pair),
-                        r.job_id.as_str(),
-                        r.attempt,
-                    ),
+                    WorkerMessage::JobRejected(r) => is_canceled(r.job_id.as_str(), r.attempt),
                     _ => false,
                 };
                 if let Some((id, attempt)) = terminal {
-                    if frame_is_for(
-                        in_flight.as_ref().map(|j| (j.job_id.as_str(), j.attempt)),
-                        id,
-                        attempt,
-                    ) {
+                    let render_ended = frame_is_for(pair_of(&in_flight), id, attempt);
+                    let task_ended = !render_ended && frame_is_for(pair_of(&in_flight_task), id, attempt);
+                    if render_ended || task_ended {
                         // Cache sweep (2.9): the job's artifacts were just
                         // used — protect them, evict older LRU entries down
                         // to the cap. Runs here, at termination, never on a
@@ -1184,9 +1339,19 @@ async fn run_session(
                         // can wait). D-10: the keys are also REMEMBERED (in
                         // the caller's set) so the next reconnect's startup
                         // sweep protects them too.
+                        // SLOTS: the job still running in the other slot
+                        // is using its artifacts right now; protect them too.
+                        let (ended, other) = if render_ended {
+                            (&in_flight, &in_flight_task)
+                        } else {
+                            (&in_flight_task, &in_flight)
+                        };
                         *protected_keys =
-                            in_flight.as_ref().map(|j| j.cache_keys.clone()).unwrap_or_default();
-                        let sweep_keys = protected_keys.clone();
+                            ended.as_ref().map(|j| j.cache_keys.clone()).unwrap_or_default();
+                        let mut sweep_keys = protected_keys.clone();
+                        if let Some(other) = other {
+                            sweep_keys.extend(other.cache_keys.iter().cloned());
+                        }
                         let sweep = tokio::task::spawn_blocking(move || {
                             crate::cache::sweep_node_caches(&sweep_keys)
                         })
@@ -1210,18 +1375,21 @@ async fn run_session(
                                 tracing::warn!(error = %e, "cache sweep after job join failed")
                             }
                         }
-                        in_flight = None;
+                        if render_ended {
+                            in_flight = None;
+                        } else {
+                            // Same as a render: the terminal frame is the
+                            // task's last act, so nothing is left to await.
+                            in_flight_task = None;
+                        }
                     }
-                    if canceled_job
-                        .as_ref()
-                        .map(|canceled| {
-                            frame_is_for(Some(canceled.pair()), id, attempt)
-                        })
-                        .unwrap_or(false)
+                    if let Some(index) = canceled_jobs
+                        .iter()
+                        .position(|canceled| frame_is_for(Some(canceled.pair()), id, attempt))
                     {
                         // F4: hand the record to the suppression branch below
                         // (which emits the cancel-ack) instead of dropping it.
-                        just_canceled = canceled_job.take();
+                        just_canceled = Some(canceled_jobs.remove(index));
                     }
                 }
                 if suppress_after_cancel {
@@ -1235,6 +1403,9 @@ async fn run_session(
                         WorkerMessage::JobRejected(r) => {
                             (r.job_id.as_str(), "jobRejected", JobOutcome::Failed)
                         }
+                        WorkerMessage::TaskComplete(c) => {
+                            (c.job_id.as_str(), "taskComplete", JobOutcome::Complete)
+                        }
                         _ => unreachable!("suppress_after_cancel only set for terminal frames"),
                     };
                     tracing::info!(
@@ -1246,10 +1417,14 @@ async fn run_session(
                     // as the next attempt, `current_job` IS that attempt —
                     // the suppressed frame belongs to the torn-down one.
                     let idle = in_flight.is_none();
+                    let task_idle = in_flight_task.is_none();
                     obs.update_status(|s| {
                         s.jobs_canceled += 1;
                         if idle && s.current_job.as_ref().is_some_and(|j| j.id == job_id) {
                             s.current_job = None;
+                        }
+                        if task_idle && s.current_task.as_ref().is_some_and(|j| j.id == job_id) {
+                            s.current_task = None;
                         }
                     });
                     obs.log(LogLine::info(format!(
@@ -1312,11 +1487,31 @@ async fn run_session(
                         }
                     }
                 } else {
+                    // A frame that changes readiness (the Chrome hand-back
+                    // blocks the node) goes out AFTER the heartbeat that
+                    // says so: dispatch requeues on the rejection, and must
+                    // already know not to offer the job here again.
+                    let now = readiness(obs, slots);
+                    if now != last_readiness {
+                        let count = u32::from(in_flight.is_some())
+                            + u32::from(in_flight_task.is_some())
+                            + u32::try_from(draining.len()).unwrap_or(u32::MAX);
+                        let busy = SlotCounts {
+                            render: u32::from(in_flight.is_some()),
+                            light: u32::from(in_flight_task.is_some()),
+                        };
+                        if sink.send(Message::Text(send(heartbeat_message(register, count, busy, &now)))).await.is_err() {
+                            obs.update_status(|s| s.connection = ConnectionState::Disconnected);
+                            drain_in_flight_jobs(&mut in_flight, &mut in_flight_task, &mut draining, pending_cancel_acks).await;
+                            return Ok(Disconnect::Abnormal);
+                        }
+                        last_readiness = now;
+                    }
                     emit(obs, &msg);
                     if sink.send(Message::Text(send(msg))).await.is_err() {
                         // PACKET 5: drain before returning — see heartbeat arm.
                         obs.update_status(|s| s.connection = ConnectionState::Disconnected);
-                        drain_in_flight_jobs(&mut in_flight, &mut draining, pending_cancel_acks).await;
+                        drain_in_flight_jobs(&mut in_flight, &mut in_flight_task, &mut draining, pending_cancel_acks).await;
                         return Ok(Disconnect::Abnormal);
                     }
                 }
@@ -1329,6 +1524,20 @@ async fn run_session(
                                 log_server_message(&msg, obs.allows_real_jobs());
                                 match msg {
                                     ServerMessage::JobAssign(assign) => {
+                                        if slots.render == 0 {
+                                            tracing::warn!(job_id = %assign.job_id, "refusing jobAssign: light-only node");
+                                            obs.log(LogLine::warn(format!(
+                                                "Job {} assigned but refused — this Mac takes model tasks only",
+                                                assign.job_id
+                                            )));
+                                            let _ = worker_tx.send(WorkerMessage::JobRejected(JobRejectedMessage {
+                                                tenant: assign.tenant.clone(),
+                                                job_id: assign.job_id.clone(),
+                                                attempt: assign.attempt,
+                                                reason: RejectReason::NotAccepting,
+                                            }));
+                                            continue;
+                                        }
                                         if !obs.is_available() {
                                             // Paused here or on the dashboard; dispatch
                                             // may not have seen the switch yet.
@@ -1414,7 +1623,7 @@ async fn run_session(
                                             // No in-flight job yet on THIS path (the
                                             // spawn is below), but drain anyway for
                                             // uniformity and safety against reorders.
-                                            drain_in_flight_jobs(&mut in_flight, &mut draining, pending_cancel_acks).await;
+                                            drain_in_flight_jobs(&mut in_flight, &mut in_flight_task, &mut draining, pending_cancel_acks).await;
                                             return Ok(Disconnect::Abnormal);
                                         }
                                         // Transition to rendering phase once the runner starts.
@@ -1444,9 +1653,14 @@ async fn run_session(
                                     }
                                     ServerMessage::Cancel(cancel)
                                         if in_flight.as_ref().map(|j| j.job_id.as_str())
-                                            == Some(cancel.job_id.as_str()) =>
+                                            == Some(cancel.job_id.as_str())
+                                            || in_flight_task.as_ref().map(|j| j.job_id.as_str())
+                                                == Some(cancel.job_id.as_str()) =>
                                     {
-                                        if let Some(mut job) = in_flight.take() {
+                                        let is_task = in_flight.as_ref().map(|j| j.job_id.as_str())
+                                            != Some(cancel.job_id.as_str());
+                                        let taken = if is_task { in_flight_task.take() } else { in_flight.take() };
+                                        if let Some(mut job) = taken {
                                             // C-4 + F4: record the cancel being torn
                                             // down — tenant + (job, attempt) pair +
                                             // the RECEIPT instant (the zero point
@@ -1458,17 +1672,22 @@ async fn run_session(
                                             // The ACK itself is NOT sent here — only
                                             // after the job task is joined (the
                                             // suppression branch / the drain path).
-                                            canceled_job = Some(CanceledJob {
+                                            let record = CanceledJob {
                                                 tenant: job.tenant.clone(),
                                                 job_id: job.job_id.clone(),
                                                 attempt: job.attempt,
                                                 received_at: Instant::now(),
-                                            });
-                                            job.cancel_received_at = canceled_job
-                                                .as_ref()
-                                                .map(|c| c.received_at);
+                                            };
+                                            job.cancel_received_at = Some(record.received_at);
+                                            // Bounded like `draining`: one record per
+                                            // live teardown; the oldest goes first.
+                                            if canceled_jobs.len() >= MAX_DRAINING_TEARDOWNS {
+                                                canceled_jobs.remove(0);
+                                            }
+                                            canceled_jobs.push(record);
                                             obs.update_status(|s| {
-                                                if let Some(j) = &mut s.current_job {
+                                                let current = if is_task { &mut s.current_task } else { &mut s.current_job };
+                                                if let Some(j) = current {
                                                     j.phase = JobPhase::Canceled;
                                                 }
                                             });
@@ -1529,22 +1748,80 @@ async fn run_session(
                                         }
                                     }
                                     ServerMessage::Cancel(_) => {}
-                                    // This node advertises no light slot, so dispatch
-                                    // must not send tasks here; refuse one cleanly so
-                                    // it is requeued instead of waiting for a lease
-                                    // timeout (the light slot arrives in 0.1.0, P3).
+                                    // SLOTS (0.1.0): a model task runs in the light
+                                    // slot, beside a render. Chrome health does not
+                                    // matter to it; the switches, the slot and its
+                                    // memory budget do. Every refusal is a
+                                    // jobRejected, so dispatch requeues at once
+                                    // instead of waiting out a lease.
                                     ServerMessage::TaskAssign(task) => {
-                                        tracing::warn!(job_id = %task.job_id, task = %task.task, "refusing taskAssign: no light slot");
-                                        obs.log(LogLine::warn(format!(
-                                            "Task {} ({}) offered but refused — this node takes no model tasks",
-                                            task.job_id, task.task
+                                        let refusal = if slots.light == 0 {
+                                            Some((RejectReason::NotAccepting, "this node takes no model tasks"))
+                                        } else if obs.locally_paused() || obs.dashboard_paused() {
+                                            Some((RejectReason::NotAccepting, "this node is paused"))
+                                        } else if !obs.allows_real_jobs() {
+                                            Some((RejectReason::NotAccepting, "\"Accept real jobs\" is OFF"))
+                                        } else if u64::from(task.budget.memory_mb) > light_memory_allowance_mb() {
+                                            Some((RejectReason::NotAccepting, "its memory budget is over what this Mac allows a task"))
+                                        } else if in_flight_task.is_some() {
+                                            Some((RejectReason::Busy, "the light slot is busy"))
+                                        } else {
+                                            None
+                                        };
+                                        if let Some((reason, why)) = refusal {
+                                            tracing::warn!(job_id = %task.job_id, task = %task.task, why, "refusing taskAssign");
+                                            obs.log(LogLine::warn(format!(
+                                                "Task {} ({}) offered but refused — {why}",
+                                                task.job_id, task.task
+                                            )));
+                                            let _ = worker_tx.send(WorkerMessage::JobRejected(JobRejectedMessage {
+                                                tenant: task.tenant.clone(),
+                                                job_id: task.job_id.clone(),
+                                                attempt: task.attempt,
+                                                reason,
+                                            }));
+                                            continue;
+                                        }
+                                        auto_upgrade_gate.mark_busy();
+                                        obs.update_status(|s| {
+                                            s.current_task = Some(JobStatus {
+                                                id: task.job_id.clone(),
+                                                tier: task.task.clone(),
+                                                progress: 0.0,
+                                                phase: JobPhase::Rendering,
+                                            });
+                                        });
+                                        obs.log(LogLine::info(format!(
+                                            "Task {} ({}, {} items) assigned — accepting",
+                                            task.job_id,
+                                            task.task,
+                                            task.items.len()
                                         )));
-                                        let _ = worker_tx.send(WorkerMessage::JobRejected(JobRejectedMessage {
+                                        if sink.send(Message::Text(send(WorkerMessage::JobAccepted(JobAcceptedMessage {
                                             tenant: task.tenant.clone(),
                                             job_id: task.job_id.clone(),
                                             attempt: task.attempt,
-                                            reason: RejectReason::NotAccepting,
-                                        }));
+                                        })))).await.is_err() {
+                                            obs.update_status(|s| s.connection = ConnectionState::Disconnected);
+                                            drain_in_flight_jobs(&mut in_flight, &mut in_flight_task, &mut draining, pending_cancel_acks).await;
+                                            return Ok(Disconnect::Abnormal);
+                                        }
+                                        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+                                        let record = InFlightJob {
+                                            job_id: task.job_id.clone(),
+                                            tenant: task.tenant.clone(),
+                                            attempt: task.attempt,
+                                            cancel: Some(cancel_tx),
+                                            cancel_received_at: None,
+                                            cache_keys: crate::task_job::cache_keys_for(&task),
+                                            handle: tokio::spawn(crate::task_job::run_task(
+                                                *task,
+                                                cancel_rx,
+                                                worker_tx.clone(),
+                                                task_limits.clone(),
+                                            )),
+                                        };
+                                        in_flight_task = Some(record);
                                     }
                                     ServerMessage::Ping(p) => {
                                         if let Some(available) = p.available {
@@ -1592,7 +1869,7 @@ async fn run_session(
                                 // runtime with it, leaving a wedged runner and
                                 // a daemonized Chrome with nothing left to
                                 // escalate. Drain before giving up.
-                                drain_in_flight_jobs(&mut in_flight, &mut draining, pending_cancel_acks).await;
+                                drain_in_flight_jobs(&mut in_flight, &mut in_flight_task, &mut draining, pending_cancel_acks).await;
                                 return Ok(Disconnect::UpgradeRequired);
                             }
                             tracing::info!(%reason, "socket closed by server");
@@ -1603,7 +1880,7 @@ async fn run_session(
                         obs.update_status(|s| s.connection = ConnectionState::Disconnected);
                         // PACKET 5: the tree we started still needs killing
                         // before this task returns — mid-grace drop strands it.
-                        drain_in_flight_jobs(&mut in_flight, &mut draining, pending_cancel_acks).await;
+                        drain_in_flight_jobs(&mut in_flight, &mut in_flight_task, &mut draining, pending_cancel_acks).await;
                         return Ok(Disconnect::Clean);
                     }
                     // tungstenite answers Ping frames automatically.
@@ -1615,7 +1892,7 @@ async fn run_session(
                             s.last_error = Some(msg.clone());
                         });
                         obs.log(LogLine::error(&msg));
-                        drain_in_flight_jobs(&mut in_flight, &mut draining, pending_cancel_acks).await;
+                        drain_in_flight_jobs(&mut in_flight, &mut in_flight_task, &mut draining, pending_cancel_acks).await;
                         // PACKET 23: this is the fly-deploy shape —
                         // "peer closed connection without sending TLS
                         // close_notify", RST, EOF mid-frame. Session over,
@@ -1626,7 +1903,7 @@ async fn run_session(
                         tracing::info!("socket stream ended");
                         obs.log(LogLine::info("Socket stream ended"));
                         obs.update_status(|s| s.connection = ConnectionState::Disconnected);
-                        drain_in_flight_jobs(&mut in_flight, &mut draining, pending_cancel_acks).await;
+                        drain_in_flight_jobs(&mut in_flight, &mut in_flight_task, &mut draining, pending_cancel_acks).await;
                         return Ok(Disconnect::Clean);
                     }
                 }

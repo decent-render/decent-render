@@ -361,7 +361,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// `marker` is the relative path that must exist for an extracted dir to count
 /// as populated; it is what makes the cache check honest rather than a bare
 /// directory-exists test.
-async fn ensure_artifact(
+pub(crate) async fn ensure_artifact(
     kind: &str,
     sha256: &str,
     get_url: &str,
@@ -686,7 +686,7 @@ fn pid_exists(pid: u32) -> bool {
 /// workdir would make the "cap" measure some other tree). Walks with an
 /// explicit heap stack (D-9, same shape as cache/sweep) — workdir trees can
 /// be nested arbitrarily deep and recursion would overflow the stack.
-fn workdir_bytes(path: &Path) -> u64 {
+pub(crate) fn workdir_bytes(path: &Path) -> u64 {
     let mut total = 0u64;
     let mut stack = vec![path.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -1302,7 +1302,7 @@ fn is_safe_signal_target(pid: u32, me: u32) -> bool {
 ///
 /// Two-stage behaviour is preserved: TERM → `CANCEL_GRACE` (10s) → KILL,
 /// followed by the recorded-browser sweep.
-async fn terminate_child(child: &mut Child, browser_pidfile: Option<&Path>) {
+pub(crate) async fn terminate_child(child: &mut Child, browser_pidfile: Option<&Path>) {
     #[cfg(unix)]
     {
         if let Some(pid) = child.id() {

@@ -5,7 +5,7 @@
 //! `gpu: allow_real_jobs` — the operator's "accept real jobs" switch, which says
 //! nothing about hardware. One shared probe is what stops that drifting again.
 
-use crate::protocol::Capabilities;
+use crate::protocol::{Capabilities, GpuCompute, Slots};
 
 /// Probe this machine, honouring operator overrides.
 ///
@@ -18,10 +18,96 @@ pub fn detect_capabilities() -> Capabilities {
         max_concurrent_jobs: Some(max_concurrent_jobs()),
         os: Some(std::env::consts::OS.to_string()),
         arch: Some(std::env::consts::ARCH.to_string()),
-        // Slots per class and the compute probe arrive with the light slot
-        // (0.1.0, P3); until then the node registers as before.
-        slots: None,
-        gpu_compute: None,
+        slots: Some(slots_from(
+            std::env::var("DECENT_RENDER_SLOTS").ok().as_deref(),
+            std::env::var("DECENT_LIGHT_SLOTS").ok().as_deref(),
+            detect_gpu_compute(),
+            physical_memory_bytes(),
+        )),
+        gpu_compute: Some(detect_gpu_compute()),
+    }
+}
+
+/// The smallest Mac that gets a light slot by default. Measured on
+/// Mac-min-1 (M2, 8 GB, 2026-12-10): a photo-to-splat task beside
+/// back-to-back renders slowed them by about 4 % with no swap.
+pub const LIGHT_SLOT_MIN_MEMORY_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// SLOTS (0.1.0): one render slot, plus one light slot for model tasks on a
+/// machine with graphics compute and at least 8 GB. The operator can turn
+/// either off (`DECENT_RENDER_SLOTS=0` makes a light-only Mac,
+/// `DECENT_LIGHT_SLOTS=0` a render-only one) or force the light slot on
+/// (`DECENT_LIGHT_SLOTS=1`). Both off is not a node: the render slot stays.
+pub fn slots_from(
+    render_var: Option<&str>,
+    light_var: Option<&str>,
+    gpu: GpuCompute,
+    memory_bytes: Option<u64>,
+) -> Slots {
+    let switch = |v: Option<&str>| match v.map(str::trim) {
+        Some("0" | "false" | "no" | "off") => Some(false),
+        Some("1" | "true" | "yes" | "on") => Some(true),
+        _ => None,
+    };
+    let render = switch(render_var).unwrap_or(true);
+    let light = switch(light_var).unwrap_or(
+        gpu != GpuCompute::None
+            && memory_bytes.is_some_and(|b| b >= LIGHT_SLOT_MIN_MEMORY_BYTES * 95 / 100),
+    );
+    Slots {
+        render: u32::from(render || !light),
+        light: u32::from(light),
+    }
+}
+
+/// Which graphics compute a model task can use here. Apple silicon always
+/// has Metal (MPS); on Linux an NVIDIA driver exposes `/dev/nvidiactl`.
+/// Anything else is `none` (the task runner may still run on the CPU, but
+/// the node does not offer a light slot for it by default).
+pub fn detect_gpu_compute() -> GpuCompute {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        GpuCompute::Mps
+    } else if cfg!(target_os = "linux") && std::path::Path::new("/dev/nvidiactl").exists() {
+        GpuCompute::Cuda
+    } else {
+        GpuCompute::None
+    }
+}
+
+/// Installed memory in bytes, if the system says.
+pub fn physical_memory_bytes() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut bytes: u64 = 0;
+        let mut size = std::mem::size_of::<u64>();
+        // SAFETY: valid NUL-terminated name, u64-sized out buffer, no new value.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"hw.memsize".as_ptr(),
+                (&mut bytes as *mut u64).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (rc == 0).then_some(bytes)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let kb: u64 = text
+            .lines()
+            .find_map(|l| l.strip_prefix("MemTotal:"))?
+            .trim()
+            .trim_end_matches("kB")
+            .trim()
+            .parse()
+            .ok()?;
+        Some(kb * 1024)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
     }
 }
 
@@ -190,6 +276,43 @@ mod tests {
         assert_eq!(max_concurrent_jobs(), 1);
         // The knob must not creep back as a parse that goes nowhere.
         assert!(!std::env::vars().any(|(k, _)| k == "DECENT_MAX_CONCURRENT_JOBS"));
+    }
+
+    #[test]
+    fn slots_default_to_a_light_slot_on_8_gb_with_graphics_compute() {
+        let gb = |n: u64| Some(n * 1024 * 1024 * 1024);
+        let s = |r, l, g, m| {
+            let s = slots_from(r, l, g, m);
+            (s.render, s.light)
+        };
+        assert_eq!(s(None, None, GpuCompute::Mps, gb(8)), (1, 1));
+        assert_eq!(s(None, None, GpuCompute::Mps, gb(4)), (1, 0));
+        assert_eq!(s(None, None, GpuCompute::None, gb(64)), (1, 0));
+        assert_eq!(s(None, None, GpuCompute::Mps, None), (1, 0));
+        assert_eq!(s(None, Some("0"), GpuCompute::Mps, gb(8)), (1, 0));
+        assert_eq!(s(None, Some("1"), GpuCompute::None, gb(4)), (1, 1));
+        assert_eq!(
+            s(Some("0"), None, GpuCompute::Mps, gb(8)),
+            (0, 1),
+            "light-only Mac"
+        );
+        assert_eq!(
+            s(Some("0"), Some("0"), GpuCompute::Mps, gb(8)),
+            (1, 0),
+            "never no slot at all"
+        );
+        assert_eq!(s(Some("junk"), None, GpuCompute::Mps, gb(16)), (1, 1));
+    }
+
+    #[test]
+    fn this_machine_reports_slots_and_compute() {
+        let caps = detect_capabilities();
+        let slots = caps.slots.expect("slots");
+        assert!(slots.render + slots.light >= 1);
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            assert_eq!(caps.gpu_compute, Some(GpuCompute::Mps));
+            assert!(physical_memory_bytes().unwrap() >= 1024 * 1024 * 1024);
+        }
     }
 
     #[test]

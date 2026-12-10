@@ -245,7 +245,7 @@ pub(crate) fn availability_text(
             if reason == supervisor_core::browser_health::CHECKING_REASON {
                 "checking that this Mac can render (a few seconds)".to_string()
             } else if nobody_logged_in {
-                "no — nobody is logged in to this Mac's desktop, so Chrome can't start and it takes no jobs. Log in (for restarts: turn on automatic login); the node checks again by itself".to_string()
+                "no — nobody is logged in to this Mac's desktop, so Chrome can't start and it takes no renders. Log in (for restarts: turn on automatic login); the node checks again by itself".to_string()
             } else {
                 format!(
                     "no — {} (last check: {reason})",
@@ -310,6 +310,11 @@ const FRESH_WINDOW_MS: u64 = 15_000;
 struct DaemonSnapshot {
     connection: String,
     current_job: Option<(String, String, f64)>,
+    /// The model task in the light slot (0.1.0): id, task name, progress.
+    current_task: Option<(String, String, f64)>,
+    /// Slots the daemon offers: (render, light). `None` for a daemon
+    /// predating 0.1.0.
+    slots: Option<(u32, u32)>,
     /// What the daemon's idle-sleep guard actually did (B-5). `None` = no
     /// guard alive (idle, download phase, or a daemon predating the line).
     keep_awake: Option<KeepAwakeState>,
@@ -377,10 +382,23 @@ fn read_daemon_snapshot_from(path: &std::path::Path) -> Option<DaemonSnapshot> {
             val("current_job_progress").parse().unwrap_or(0.0),
         ))
     };
+    let task_id = val("current_task_id");
+    let current_task = (!task_id.is_empty()).then(|| {
+        (
+            task_id.to_string(),
+            val("current_task_name").to_string(),
+            val("current_task_progress").parse().unwrap_or(0.0),
+        )
+    });
+    let slots = val("slots")
+        .split_once(',')
+        .and_then(|(r, l)| Some((r.parse().ok()?, l.parse().ok()?)));
     let upd = val("update_available");
     Some(DaemonSnapshot {
         connection: val("connection").to_string(),
         current_job,
+        current_task,
+        slots,
         keep_awake: KeepAwakeState::from_token(val("keep_awake")),
         available_keep_awake: KeepAwakeState::from_token(val("available_keep_awake")),
         locally_paused: val("locally_paused") == "true",
@@ -1361,6 +1379,26 @@ async fn main() -> anyhow::Result<()> {
                                     .map(|j| j.progress.to_string())
                                     .unwrap_or_default(),
                             );
+                            let task = &s.current_task;
+                            line(
+                                "current_task_id",
+                                task.as_ref().map(|t| t.id.as_str()).unwrap_or(""),
+                            );
+                            line(
+                                "current_task_name",
+                                task.as_ref().map(|t| t.tier.as_str()).unwrap_or(""),
+                            );
+                            line(
+                                "current_task_progress",
+                                &task
+                                    .as_ref()
+                                    .map(|t| t.progress.to_string())
+                                    .unwrap_or_default(),
+                            );
+                            line(
+                                "slots",
+                                &s.slots.map(|(r, l)| format!("{r},{l}")).unwrap_or_default(),
+                            );
                             line(
                                 "keep_awake",
                                 keepawake::current_state()
@@ -1703,6 +1741,13 @@ async fn main() -> anyhow::Result<()> {
                             println!("current job : {id} · {phase} · {pct}%");
                         }
                         None => println!("current job : idle"),
+                    }
+                    if let Some((id, name, prog)) = &s.current_task {
+                        let pct = (prog.clamp(0.0, 1.0) * 100.0).round() as u32;
+                        println!("model task  : {id} · {name} · {pct}%");
+                    }
+                    if let Some(slots) = s.slots {
+                        println!("slots       : {}", slots_text(slots));
                     }
                     if has_job {
                         println!(
@@ -2505,6 +2550,39 @@ fn status_file_check() -> Check {
 /// CHROME HEALTH (2026-12-09): FAIL while the running node reports that
 /// Chrome can't start (it takes no jobs then). OK otherwise, including when
 /// the daemon is not running (the status check covers that).
+/// What a node offers, in words: `render and model tasks (one each)`.
+fn slots_text((render, light): (u32, u32)) -> String {
+    match (render > 0, light > 0) {
+        (true, true) => "renders and model tasks, one of each at a time".into(),
+        (true, false) => "renders only (no model tasks)".into(),
+        (false, true) => "model tasks only (no renders)".into(),
+        (false, false) => "none".into(),
+    }
+}
+
+/// SLOTS (0.1.0): what this Mac takes, and why it has no light slot when it
+/// has none. Informational: a render-only Mac is a valid node.
+fn slots_check(caps: &supervisor_core::protocol::Capabilities) -> Check {
+    use supervisor_core::protocol::GpuCompute;
+    let slots = caps.slots.map(|s| (s.render, s.light)).unwrap_or((1, 0));
+    let compute = match caps.gpu_compute {
+        Some(GpuCompute::Mps) => "Apple GPU (Metal)",
+        Some(GpuCompute::Cuda) => "NVIDIA GPU (CUDA)",
+        _ => "none",
+    };
+    let mut detail = format!("{}; graphics compute: {compute}", slots_text(slots));
+    if slots.1 == 0 && std::env::var("DECENT_LIGHT_SLOTS").ok().as_deref() != Some("0") {
+        detail.push_str(
+            "; model tasks need graphics compute and at least 8 GB (set DECENT_LIGHT_SLOTS=1 to force)",
+        );
+    }
+    Check {
+        name: "slots",
+        level: Level::Ok,
+        detail,
+    }
+}
+
 fn chrome_check(snap: Option<&DaemonSnapshot>) -> Check {
     match snap.and_then(|s| s.browser_unavailable.as_deref()) {
         Some(reason) if reason == supervisor_core::browser_health::CHECKING_REASON => Check {
@@ -2677,6 +2755,7 @@ async fn run_doctor() -> i32 {
         daemon_check(),
         status_file_check(),
         chrome_check(read_daemon_snapshot().filter(|s| s.is_fresh()).as_ref()),
+        slots_check(&detect_capabilities()),
         log_check(),
         dispatch_check().await,
         disk_check(),
@@ -2876,7 +2955,7 @@ fn unattended_checks(f: &MacFacts) -> Vec<Check> {
         check(
             "desktop",
             Level::Fail,
-            &format!("nobody is logged in to this Mac's desktop, so Chrome can't start and the node takes no jobs. Fix: log in; for restarts: {AUTO_LOGIN_FIX}"),
+            &format!("nobody is logged in to this Mac's desktop, so Chrome can't start and the node takes no renders. Fix: log in; for restarts: {AUTO_LOGIN_FIX}"),
         )
     } else {
         check("desktop", Level::Ok, "someone is logged in, so Chrome can start")
@@ -2899,7 +2978,7 @@ fn unattended_checks(f: &MacFacts) -> Vec<Check> {
         out.push(check(
             "auto-logout",
             Level::Fail,
-            &format!("macOS logs you out after {mins} min of inactivity; without a logged-in desktop Chrome can't start, so the node takes no jobs. Fix: System Settings > Privacy & Security > Advanced > Log out automatically after inactivity: off"),
+            &format!("macOS logs you out after {mins} min of inactivity; without a logged-in desktop Chrome can't start, so the node takes no renders. Fix: System Settings > Privacy & Security > Advanced > Log out automatically after inactivity: off"),
         ));
     }
     // Power cut.
@@ -3509,6 +3588,8 @@ mod helper_unit_tests {
         let mk = |age_ms: u64| DaemonSnapshot {
             connection: String::new(),
             current_job: None,
+            current_task: None,
+            slots: None,
             keep_awake: None,
             available_keep_awake: None,
             locally_paused: false,
@@ -3590,10 +3671,56 @@ mod daemon_status_tests {
     }
 
     #[test]
+    fn status_reads_the_model_task_and_slots() {
+        let dir = std::env::temp_dir().join(format!("decent-status-slots-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("daemon-status");
+        std::fs::write(
+            &path,
+            "connection=Registered\ncurrent_task_id=t-1\ncurrent_task_name=photo-splat-layers@1\ncurrent_task_progress=0.5\nslots=1,1\nupdated_at_ms=1\n",
+        )
+        .unwrap();
+        let snap = read_daemon_snapshot_from(&path).unwrap();
+        assert_eq!(
+            snap.current_task,
+            Some(("t-1".to_string(), "photo-splat-layers@1".to_string(), 0.5))
+        );
+        assert_eq!(snap.slots, Some((1, 1)));
+        assert_eq!(snap.current_job, None);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn doctor_says_what_this_mac_takes() {
+        use supervisor_core::protocol::{Capabilities, GpuCompute, Slots};
+        let caps = |render, light, compute| Capabilities {
+            gpu: true,
+            max_concurrent_jobs: Some(1),
+            os: None,
+            arch: None,
+            slots: Some(Slots { render, light }),
+            gpu_compute: Some(compute),
+        };
+        let both = slots_check(&caps(1, 1, GpuCompute::Mps));
+        assert_eq!(both.level, Level::Ok);
+        assert!(
+            both.detail.starts_with("renders and model tasks"),
+            "{}",
+            both.detail
+        );
+        assert!(both.detail.contains("Metal"));
+        let render_only = slots_check(&caps(1, 0, GpuCompute::None));
+        assert!(render_only.detail.starts_with("renders only"));
+        assert!(render_only.detail.contains("at least 8 GB"));
+    }
+
+    #[test]
     fn doctor_fails_while_chrome_cannot_start() {
         let base = DaemonSnapshot {
             connection: "Registered".into(),
             current_job: None,
+            current_task: None,
+            slots: None,
             keep_awake: None,
             available_keep_awake: None,
             locally_paused: false,

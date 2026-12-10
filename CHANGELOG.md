@@ -8,6 +8,51 @@ The format follows Keep a Changelog and semantic versioning.
 
 ## [Unreleased]
 
+### Added
+
+- **Model tasks beside renders (0.1.0).** A Mac with Apple graphics and at
+  least 8 GB now offers two slots: its render slot as before, and a light
+  slot for one model task at a time (the first is photo to splat for
+  listing photos). The node downloads the task's runner and model packages
+  once and keeps them like render payloads, runs the task in its own
+  working folder with its own process group and a short, fixed list of
+  environment variables, and deletes the folder after. A task stops on
+  dispatch's cancel, its time limit, silence, the disk cap, or the new
+  memory guard: the node adds up the macOS footprint of the task's
+  processes (which, unlike plain process memory, includes what a model
+  holds on the GPU) and stops a runaway task above twice its memory budget
+  or half the Mac's memory, whichever is more, and any task when the whole
+  Mac reaches critical memory pressure, so a render beside it keeps
+  priority. Measured with the real photo-to-splat runner through this code
+  on the 8 GB Mac mini: 10 photos in 48 s, peak footprint 3.45 GB, renders
+  beside it as fast as beside the earlier test harness. If a task stops after some photos
+  finished, those photos are still delivered and only the rest are marked
+  failed.
+- `DECENT_LIGHT_SLOTS=0` makes a render-only Mac, `DECENT_RENDER_SLOTS=0` a
+  model-tasks-only Mac, `DECENT_LIGHT_SLOTS=1` forces the light slot on.
+  `decent doctor` and `decent status` say what this Mac takes; status and
+  the TUI show the running model task.
+
+### Changed
+
+- **A Mac whose Chrome can't start still runs model tasks.** Chrome only
+  matters to renders, so a Mac at the login window says "no renders" but
+  keeps its light slot (and stays awake for it).
+- **The heartbeat now carries the busy slots and whether model tasks are
+  taken** (`busy`, `lightAvailable`; older dispatches ignore both).
+
+### Fixed
+
+- **A Mac that hands a job back tells dispatch first.** On 2026-12-10, when
+  Chrome could not start, dispatch offered the same job back six times in
+  13 seconds, because the node said "not available" only at its next
+  periodic heartbeat. Now any change in readiness is sent at once, and
+  before the hand-back itself.
+- **Logging in brings a blocked Mac back at once.** After the operator
+  logged in, the node waited up to five minutes for its next Chrome check.
+  While blocked it now looks for a desktop session every 5 seconds and
+  checks Chrome the moment one appears.
+
 ## [0.0.17] - 2026-12-10
 
 ### Fixed

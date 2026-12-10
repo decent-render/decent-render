@@ -29,6 +29,7 @@ pub mod purge;
 pub mod runner;
 pub mod status;
 pub mod sweep;
+pub mod task_job;
 pub mod task_runner;
 
 /// Test-only cleanup guards (BACKLOG N-24). Compiled only for tests.
