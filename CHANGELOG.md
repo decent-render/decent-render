@@ -8,6 +8,8 @@ The format follows Keep a Changelog and semantic versioning.
 
 ## [Unreleased]
 
+## [0.0.18] - 2026-12-10
+
 ### Fixed
 
 - **A node no longer drops off the farm when dispatch restarts.** On
