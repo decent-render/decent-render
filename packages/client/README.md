@@ -67,6 +67,54 @@ result.outputUrl;       // null: the farm holds no file
 
 You can also pass your own `{uploadUrl, checkUrl}` from any signer.
 
+## Model tasks (decent 0.1.0): photo to splat
+
+A model task runs a model on the farm for every item of one job, for
+example every photo of one listing turned into a splat scene. One job per
+listing (1 to 200 items); the farm loads the model once.
+
+Photos never pass through the farm: each item names a presigned GET for its
+input and a presigned PUT per output, in **your** storage. The Mac fetches
+and writes them directly. `s3TaskItem()` signs those links for an S3 or R2
+bucket (Web Crypto only, so it runs in a Worker):
+
+```ts
+import {runTaskOnFarm, s3TaskItem} from '@decent-render/client';
+
+const storage = {endpoint: 'https://<account>.r2.cloudflarestorage.com', bucket: 'my-bucket',
+  accessKeyId: env.R2_ACCESS_KEY_ID, secretAccessKey: env.R2_SECRET_ACCESS_KEY, expiresInSeconds: 6 * 3600};
+
+const items = await Promise.all(photos.map((key, i) => s3TaskItem({
+  ...storage, id: `p${i}`, inputKey: key,
+  outputKeys: {'scene.sog': `${listing}/splat/p${i}.sog`, 'meta.json': `${listing}/splat/p${i}.json`},
+})));
+
+const result = await runTaskOnFarm({apiKey, task: 'photo-splat-layers@1', priority: 'interactive', items});
+// result.succeeded: ['p0', 'p2', ...]; result.failed: [{id: 'p1', error: 'bad input: ...'}]
+```
+
+- **Outputs of `photo-splat-layers@1`:** `scene.sog` (the splat scene, 2 to 4
+  MB, for Spark), `meta.json` (`camera {w, h, vfov, pivot, cx, cy}`, splat
+  counts, timings, model ids), `preview.jpg`. Ask only for what you use.
+  Param: `maxSide` (256 to 2048, default 1152).
+- **Price:** 2 credits per photo that succeeds. Credits for every item are
+  held at submit; failed items, and failed or canceled jobs, cost nothing.
+- **Time:** about 5 s per photo on an 8 GB Mac mini beside a render; the
+  first job after a new runner version takes about 30 s longer.
+- **Partial results are results:** `runTaskOnFarm` resolves when the job
+  completes, even if some items failed. It throws `TASK_FAILED` (nothing
+  could be done, or the job ran out of attempts or time), `TASK_CANCELED`, or
+  `TASK_TIMEOUT` (it then cancels the job).
+- **Priority:** `interactive` (a customer waiting) goes before `batch`.
+- **Failures you do not have to handle:** a farm redeploy or a dropped
+  connection while waiting is retried (`pollRetries`, default 5). A Mac that
+  disappears mid-job: the farm runs the job again elsewhere (at most 3
+  attempts in all).
+- **Not retried:** `submitTask` itself, so a lost answer never submits a
+  listing twice. On a network error, check before resubmitting.
+
+Lower-level: `submitTask()`, `getTaskProgress()`, `cancelTask()`.
+
 ## Functions
 
 Public functions:
@@ -76,7 +124,9 @@ Public functions:
 - `bundleAndUpload()` — validates `remotionVersion` (strict semver,
   `major.minor.patch`) BEFORE archiving; a malformed version throws a
   `FarmApiError` with `kind: 'client'` and no fs/network work done.
-- `renderMediaOnFarm()`
+- `renderMediaOnFarm()` — a status poll that fails transiently (a farm
+  redeploy, a dropped connection, 429/502/503/504) is retried (`pollRetries`,
+  default 5) instead of failing the wait.
 - `renderStillOnFarm()` — ONE frame of the composition as a **lossless PNG**
   (FARM-STILL): `renderStillOnFarm({apiKey, bundleSha256, inputProps, frame,
   compositionId?, chromiumOptions?, compositionWidth, compositionHeight,

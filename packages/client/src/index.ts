@@ -21,6 +21,15 @@ import {
   type CancelRenderResponse,
   type EnqueueRenderRequest,
   type RenderStatusResponse,
+  submitTaskRequestSchema,
+  submitTaskResponseSchema,
+  taskStatusResponseSchema,
+  cancelTaskResponseSchema,
+  type SubmitTaskRequest,
+  type SubmitTaskResponse,
+  type TaskStatusResponse,
+  type CancelTaskResponse,
+  type TaskItemResult,
   type WebhookEndpoint,
   type VersionsResponse,
   type WorkerAvailabilityResponse,
@@ -32,6 +41,14 @@ import {
 // the whole schema module through the root entry point (guarded against by
 // src/__tests__/surface.test.ts).
 export type {
+  SubmitTaskRequest,
+  SubmitTaskResponse,
+  TaskStatusResponse,
+  CancelTaskResponse,
+  TaskItemResult,
+  TaskItem,
+} from './schemas.js';
+export type {
   BalanceResponse,
   CancelRenderResponse,
   EnqueueRenderRequest,
@@ -42,8 +59,8 @@ export type {
   WebhookEndpoint,
   WorkerAvailabilityResponse,
 } from './schemas.js';
-export {s3Destination, MAX_PRESIGN_EXPIRES_SECONDS} from './s3-destination.js';
-export type {OutputDestination, S3DestinationOptions} from './s3-destination.js';
+export {s3Destination, s3TaskItem, MAX_PRESIGN_EXPIRES_SECONDS} from './s3-destination.js';
+export type {OutputDestination, S3DestinationOptions, S3TaskItemOptions} from './s3-destination.js';
 import type {OutputDestination} from './s3-destination.js';
 
 const DEFAULT_API_URL = 'https://decent-render-dispatch.fly.dev';
@@ -137,6 +154,8 @@ export function getVersions(options: RequestOptions): Promise<VersionsResponse> 
 export type RenderMediaOnFarmOptions = RequestOptions & EnqueueRenderRequest & {
   pollIntervalMs?: number;
   timeoutMs?: number;
+  /** Extra tries for a poll that fails transiently (default 5). */
+  pollRetries?: number;
   onProgress?: (status: RenderStatusResponse) => void;
   waitForCompletion?: (renderId: string) => Promise<RenderStatusResponse>;
 };
@@ -180,6 +199,41 @@ const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, 
   signal?.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason); }, {once: true});
 });
 
+/** Statuses a poll retries: rate limited, or the farm briefly away (a redeploy). */
+const TRANSIENT_STATUSES = new Set([429, 502, 503, 504]);
+
+/**
+ * True for a failure worth retrying while POLLING (never while submitting:
+ * a submit that reached the farm but lost its answer would be sent twice):
+ * a transient status above, or the request never got an answer (fetch threw
+ * a TypeError: connection refused or reset, DNS). Aborts are never transient.
+ */
+export function isTransientFarmError(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return false;
+  if (error instanceof FarmApiError) return error.kind === 'http' && TRANSIENT_STATUSES.has(error.status);
+  return error instanceof TypeError;
+}
+
+/**
+ * One status read with retries for transient failures: up to `retries`
+ * more tries, waiting 1, 2, 4, 8 s (at most 15 s) between them. A farm
+ * redeploy takes the API away for seconds; a long wait for a render or a
+ * task must not fail because one poll landed in that gap.
+ */
+async function pollWithRetry<T>(read: () => Promise<T>, retries: number, signal?: AbortSignal): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await read();
+    } catch (error) {
+      if (attempt >= retries || !isTransientFarmError(error, signal)) throw error;
+      await sleep(Math.min(15_000, 1000 * 2 ** attempt), signal);
+    }
+  }
+}
+
+/** Default number of extra tries for one poll that fails transiently. */
+export const DEFAULT_POLL_RETRIES = 5;
+
 /**
  * Enqueue a render and wait for it to finish.
  *
@@ -192,7 +246,9 @@ const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, 
  * abort cannot cancel the cancel. Renders that reach `complete`, `failed`, or
  * `canceled` on their own are never canceled by this function.
  *
- * Other errors (a network failure, a farm 5xx while polling) do NOT cancel:
+ * A poll that fails transiently (no answer, 429, 502, 503, 504: a farm
+ * redeploy) is retried up to `pollRetries` times (default 5) with growing
+ * waits. Other errors, and a poll that keeps failing, do NOT cancel:
  * the render may still finish, and the farm will settle it; use
  * `getRenderProgress()` / `cancelRender()` with the `renderId` if you want to
  * resume or stop it.
@@ -214,7 +270,11 @@ export async function renderMediaOnFarm(options: RenderMediaOnFarmOptions): Prom
     try {
       status = options.waitForCompletion
         ? await options.waitForCompletion(enqueued.renderId)
-        : await getRenderProgress({...options, renderId: enqueued.renderId});
+        : await pollWithRetry(
+            () => getRenderProgress({...options, renderId: enqueued.renderId}),
+            options.pollRetries ?? DEFAULT_POLL_RETRIES,
+            options.signal,
+          );
     } catch (error) {
       // An abort during the poll request surfaces as the fetch rejecting.
       if (options.signal?.aborted) return abandon(error);
@@ -494,4 +554,120 @@ export function updateWebhook(options: RequestOptions & {webhookId: string; url?
 }
 export function deleteWebhook(options: RequestOptions & {webhookId: string}) {
   return requestJson(options, `/api/v1/webhooks/${encodeURIComponent(options.webhookId)}`, webhookDeleteResponseSchema, {method: 'DELETE'});
+}
+
+// ── Model tasks (decent 0.1.0) ──────────────────────────────────────────────
+
+export type SubmitTaskOptions = RequestOptions & SubmitTaskRequest;
+
+/**
+ * Submit a model task job (for example `photo-splat-layers@1` for every
+ * photo of one listing). Each item names the tenant's own presigned GET for
+ * its input and presigned PUTs for its outputs, valid for hours: the job may
+ * wait for a free Mac before it runs. Credits for every item are held now;
+ * only items that succeed are charged.
+ *
+ * Not retried on failure: a submit that reached the farm but lost its
+ * answer would be submitted twice. Errors: `INVALID_REQUEST` (400, with
+ * `details.issues`), `UNSUPPORTED_TASK` (422), `INSUFFICIENT_CREDITS` (402).
+ */
+export async function submitTask(options: SubmitTaskOptions): Promise<SubmitTaskResponse> {
+  const {apiKey: _k, apiUrl: _u, signal: _s, ...request} = options;
+  const body = submitTaskRequestSchema.parse(request);
+  return requestJson(options, '/api/v1/tasks', submitTaskResponseSchema, {method: 'POST', body: JSON.stringify(body)});
+}
+
+export type GetTaskProgressOptions = RequestOptions & {taskJobId: string};
+export function getTaskProgress(options: GetTaskProgressOptions): Promise<TaskStatusResponse> {
+  return requestJson(options, `/api/v1/tasks/${encodeURIComponent(options.taskJobId)}`, taskStatusResponseSchema);
+}
+
+export type CancelTaskOptions = RequestOptions & {taskJobId: string};
+/** Cancel a task job. Free; a Mac running it is told to stop. 409 if it already ended. */
+export function cancelTask(options: CancelTaskOptions): Promise<CancelTaskResponse> {
+  return requestJson(options, `/api/v1/tasks/${encodeURIComponent(options.taskJobId)}/cancel`, cancelTaskResponseSchema, {method: 'POST'});
+}
+
+export type RunTaskOnFarmOptions = SubmitTaskOptions & {
+  /** Between polls (default 2000 ms). */
+  pollIntervalMs?: number;
+  /** Give up (and cancel the job) after this long (default 30 min). */
+  timeoutMs?: number;
+  /** Extra tries for a poll that fails transiently (default 5). */
+  pollRetries?: number;
+  onProgress?: (status: TaskStatusResponse) => void;
+};
+
+export type RunTaskOnFarmResult = {
+  taskJobId: string;
+  /** One result per submitted item, in submission order. */
+  results: TaskItemResult[];
+  /** The items that succeeded (`ok: true`). */
+  succeeded: string[];
+  /** The items that failed, with the reason. Their outputs were not written. */
+  failed: Array<{id: string; error: string}>;
+  creditsSettled: number | null;
+  wallMs: number | null;
+};
+
+/**
+ * Submit a task job and wait for it.
+ *
+ * - Resolves when the job completes, **even if some items failed**: a
+ *   listing with nineteen good photos and one bad one is a result, not an
+ *   error. Check `failed`.
+ * - Throws `TASK_FAILED` (no item could be done, or the job ran out of
+ *   attempts or time) or `TASK_CANCELED` as a FarmApiError of kind
+ *   `client`, with the status in `details`.
+ * - A poll that fails transiently (no answer, 429, 502, 503, 504: a farm
+ *   redeploy) is retried with growing waits.
+ * - Cancels what it abandons: on its own timeout (`TASK_TIMEOUT`) or the
+ *   caller's abort it cancels the job before throwing, so the farm does not
+ *   run work nobody waits for.
+ */
+export async function runTaskOnFarm(options: RunTaskOnFarmOptions): Promise<RunTaskOnFarmResult> {
+  const {pollIntervalMs, timeoutMs, pollRetries, onProgress, ...submitOptions} = options;
+  const submitted = await submitTask(submitOptions);
+  const auth = {apiKey: options.apiKey, apiUrl: options.apiUrl};
+  const deadline = Date.now() + (timeoutMs ?? 30 * 60 * 1000);
+  const abandon = async (error: unknown): Promise<never> => {
+    await cancelTask({...auth, taskJobId: submitted.taskJobId}).catch(() => undefined);
+    throw error;
+  };
+  for (;;) {
+    let status: TaskStatusResponse;
+    try {
+      status = await pollWithRetry(
+        () => getTaskProgress({...auth, signal: options.signal, taskJobId: submitted.taskJobId}),
+        pollRetries ?? DEFAULT_POLL_RETRIES,
+        options.signal,
+      );
+    } catch (error) {
+      if (options.signal?.aborted) return abandon(error);
+      throw error;
+    }
+    onProgress?.(status);
+    if (status.status === 'complete') {
+      const results = status.results ?? [];
+      return {
+        taskJobId: status.taskJobId,
+        results,
+        succeeded: results.filter((r) => r.ok).map((r) => r.id),
+        failed: results.filter((r) => !r.ok).map((r) => ({id: r.id, error: r.error ?? 'failed'})),
+        creditsSettled: status.creditsSettled,
+        wallMs: status.wallMs,
+      };
+    }
+    if (status.status === 'failed' || status.status === 'canceled') {
+      throw new FarmApiError(409, status.error ?? `Task ${status.status}`, `TASK_${status.status.toUpperCase()}`, status, 'client');
+    }
+    if (Date.now() >= deadline) {
+      return abandon(new FarmApiError(408, `Timed out waiting for task ${submitted.taskJobId}`, 'TASK_TIMEOUT', undefined, 'client'));
+    }
+    try {
+      await sleep(pollIntervalMs ?? 2000, options.signal);
+    } catch (error) {
+      return abandon(error);
+    }
+  }
 }

@@ -32,6 +32,14 @@ const PUBLIC_VALUE_EXPORTS = [
   'updateWebhook',
   'verifyWebhookSignature',
   'WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS',
+  // 0.7.0: model tasks, and the shared transient-poll rule.
+  'DEFAULT_POLL_RETRIES',
+  'cancelTask',
+  'getTaskProgress',
+  'isTransientFarmError',
+  'runTaskOnFarm',
+  'submitTask',
+  's3TaskItem',
 ].sort();
 
 describe('public export surface (D-15 / U-16)', () => {

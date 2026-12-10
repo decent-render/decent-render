@@ -139,3 +139,39 @@ export async function s3Destination(options: S3DestinationOptions): Promise<Outp
   const [uploadUrl, checkUrl] = await Promise.all([presign('PUT', base, signing), presign('GET', base, signing)]);
   return {uploadUrl, checkUrl};
 }
+
+/** What `s3TaskItem` signs: one task item in the caller's own S3/R2 bucket. */
+export type S3TaskItemOptions = Omit<S3DestinationOptions, 'key'> & {
+  /** The item id the farm reports results under (lowercase, digits, `.`, `_`, `-`). */
+  id: string;
+  /** Key of the input object (for example the listing photo). */
+  inputKey: string;
+  /** Output name to the key it is written to, for example `{'scene.sog': 'l1/p1/scene.sog'}`. */
+  outputKeys: Record<string, string>;
+};
+
+/**
+ * Sign one MODEL TASK item (decent 0.1.0) in the caller's own bucket: a
+ * presigned GET for the input and a presigned PUT per named output, for
+ * `submitTask` / `runTaskOnFarm`. Runs in Workers, Node and Bun (Web Crypto
+ * only). Give the links hours: a job can wait for a free Mac before it
+ * runs (default 24 h, at most 7 days).
+ */
+export async function s3TaskItem(options: S3TaskItemOptions): Promise<{
+  id: string;
+  inputGetUrl: string;
+  outputPutUrls: Record<string, string>;
+}> {
+  const {id, inputKey, outputKeys, ...storage} = options;
+  const names = Object.keys(outputKeys);
+  if (names.length === 0) throw new TypeError('s3TaskItem: at least one output is required');
+  const [input, ...outputs] = await Promise.all([
+    s3Destination({...storage, key: inputKey}),
+    ...names.map((name) => s3Destination({...storage, key: outputKeys[name]!})),
+  ]);
+  return {
+    id,
+    inputGetUrl: input!.checkUrl,
+    outputPutUrls: Object.fromEntries(names.map((name, i) => [name, outputs[i]!.uploadUrl])),
+  };
+}

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.7.0 — unreleased (decent 0.1.0)
+
+- **Model tasks:** `submitTask()`, `getTaskProgress()`, `cancelTask()` and
+  `runTaskOnFarm()` for `POST /api/v1/tasks` (for example
+  `photo-splat-layers@1`, one job per listing, up to 200 items). Partial
+  results resolve; `TASK_FAILED`, `TASK_CANCELED`, `TASK_TIMEOUT` throw.
+  `runTaskOnFarm` cancels a job it stops waiting for. Schemas under
+  `@decent-render/client/schemas`: `submitTaskRequestSchema`,
+  `taskStatusResponseSchema` and friends.
+- **`s3TaskItem()`:** signs one task item's input GET and output PUTs in your
+  own S3/R2 bucket (Web Crypto; runs in Workers).
+- **Polls survive a farm redeploy:** `renderMediaOnFarm` and
+  `runTaskOnFarm` retry a status poll that fails transiently (no answer,
+  429, 502, 503, 504) up to `pollRetries` times (default 5, waits 1 to 15 s).
+  Before, one failed poll threw and left the render running unwatched.
+  `isTransientFarmError()` exposes the rule. Submits are never retried.
+
 ## 0.6.0 — 2026-12-09
 
 - **Type change (breaking for TypeScript callers):** `outputUrl` on the

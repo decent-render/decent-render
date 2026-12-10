@@ -260,3 +260,73 @@ export const apiErrorSchema = z.object({
   code: z.string().optional(),
   supportedRemotionVersions: z.array(z.string()).optional(),
 }).passthrough();
+
+// ── Model tasks (decent 0.1.0) ──────────────────────────────────────────────
+//
+// A task job runs a model task (for example photo to splat) on the farm for
+// every item of one job: up to 200 items, each with the tenant's own
+// presigned GET (the input) and presigned PUTs (the named outputs) into the
+// tenant's storage. Nothing passes through farm storage. The farm checks the
+// full rules (id and output name formats, public https hosts, lengths); these
+// schemas check the shape before sending.
+
+/** An item id: lowercase letters, digits, `.`, `_`, `-`; at most 64 characters. */
+export const TASK_ITEM_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+export const taskItemSchema = z.object({
+  id: z.string().regex(TASK_ITEM_ID),
+  inputGetUrl: z.string().url().startsWith('https://'),
+  outputPutUrls: z
+    .record(z.string().regex(TASK_ITEM_ID), z.string().url().startsWith('https://'))
+    .refine((o) => Object.keys(o).length >= 1 && Object.keys(o).length <= 8, {message: '1 to 8 outputs'}),
+});
+export type TaskItem = z.infer<typeof taskItemSchema>;
+
+export const submitTaskRequestSchema = z.object({
+  /** `name@version`, for example `photo-splat-layers@1`. */
+  task: z.string().regex(/^[a-z0-9][a-z0-9.-]*@[0-9]+$/),
+  /** Interactive jobs (a customer waiting) go before batch jobs. Default batch. */
+  priority: z.enum(['interactive', 'batch']).optional(),
+  params: z.record(z.string(), z.string().max(1024)).optional(),
+  items: z
+    .array(taskItemSchema)
+    .min(1)
+    .max(200)
+    .refine((items) => new Set(items.map((i) => i.id)).size === items.length, {message: 'item ids must be unique'}),
+});
+export type SubmitTaskRequest = z.infer<typeof submitTaskRequestSchema>;
+
+export const submitTaskResponseSchema = z.object({
+  taskJobId: z.string(),
+  status: z.literal('pending'),
+  creditsReserved: z.number().int().nonnegative(),
+});
+export type SubmitTaskResponse = z.infer<typeof submitTaskResponseSchema>;
+
+export const taskItemResultSchema = z.object({
+  id: z.string(),
+  ok: z.boolean(),
+  error: z.string().optional(),
+});
+export type TaskItemResult = z.infer<typeof taskItemResultSchema>;
+
+export const taskStatusResponseSchema = z.object({
+  taskJobId: z.string(),
+  task: z.string(),
+  priority: z.enum(['interactive', 'batch']),
+  status: z.enum(['pending', 'assigned', 'running', 'complete', 'failed', 'canceled']),
+  itemCount: z.number().int().positive(),
+  itemsDone: z.number().int().nonnegative(),
+  /** One result per item once complete; null before. */
+  results: z.array(taskItemResultSchema).nullable(),
+  creditsReserved: z.number().int().nonnegative(),
+  creditsSettled: z.number().int().nonnegative().nullable(),
+  wallMs: z.number().int().nonnegative().nullable(),
+  error: z.string().nullable(),
+  createdAt: z.string().nullable(),
+  completedAt: z.string().nullable(),
+});
+export type TaskStatusResponse = z.infer<typeof taskStatusResponseSchema>;
+
+export const cancelTaskResponseSchema = z.object({taskJobId: z.string(), status: z.literal('canceled')});
+export type CancelTaskResponse = z.infer<typeof cancelTaskResponseSchema>;
