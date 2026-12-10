@@ -764,6 +764,7 @@ fn progress_to_wire(
         progress,
         elapsed_ms,
         frames_so_far,
+        items_so_far: None,
     })
 }
 

@@ -4,6 +4,27 @@ Notable changes to `@decent-render/protocol`. The package is versioned
 independently of the wire `PROTOCOL_VERSION` (which stays **2**); the wire format
 itself is governed by `fixtures/v2.json` (the shared Rust⇄TS contract).
 
+## [Unreleased] — 0.3.0
+
+- **Model tasks beside renders (decent 0.1.0)** — additive, no
+  `PROTOCOL_VERSION` change (stays 2):
+  - `register.capabilities.slots` `{render, light}`: how many renders and how
+    many small model tasks a node runs at once (sum at least 1);
+    `register.capabilities.gpuCompute` `mps` | `cuda` | `none`. Both optional;
+    a node without `slots` never receives a task.
+  - `heartbeat.busy` `{render, light}`: busy slots per class. Optional.
+  - `jobProgress.itemsSoFar`: items finished in a task job. Optional.
+  - New server frame `taskAssign`: a named task (`name@version`) in the light
+    slot, pinned runner package and weights (`sha256` + presigned GET), 1 to
+    200 items (unique ids; one input GET and named output PUTs each, plain
+    file names only), string params, a memory and time budget, `purgeAfter`.
+  - New worker frame `taskComplete`: per-item `ok` and short `error`,
+    `wallMs` and `itemsDone`.
+  - Shared fixtures: 8 accept cases and 11 rejects (slots summing to 0,
+    unknown gpuCompute, duplicate item ids, no items, item without outputs,
+    bad task name, render slot, purgeAfter false, malformed sha256, zero
+    budget, an output name that is a path).
+
 ## [0.2.2] — 2026-12-09
 
 - **Why a node takes no jobs, and crash restarts (2026-12-09)** — two

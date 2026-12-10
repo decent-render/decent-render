@@ -114,6 +114,55 @@ pub struct Capabilities {
     /// box once the platform matrix lands. Nothing consumes it for routing yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arch: Option<String>,
+    /// How many jobs of each class this node runs at once (0.1.0). Absent
+    /// (older nodes) = `{render: max_concurrent_jobs or 1, light: 0}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slots: Option<Slots>,
+    /// Graphics compute model tasks can use (0.1.0), probed, not assumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_compute: Option<GpuCompute>,
+}
+
+/// Job slots per class (0.1.0): at most `render` renders (`jobAssign`) and
+/// at most `light` model tasks (`taskAssign`) at once; the classes never
+/// borrow each other's slots. At least one slot in all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "SlotCounts")]
+pub struct Slots {
+    pub render: u32,
+    pub light: u32,
+}
+
+/// Busy (or total) slot counts per class, unchecked: also the shape of
+/// `heartbeat.busy`, where zero in both is normal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SlotCounts {
+    pub render: u32,
+    pub light: u32,
+}
+
+impl TryFrom<SlotCounts> for Slots {
+    type Error = &'static str;
+    fn try_from(c: SlotCounts) -> Result<Self, Self::Error> {
+        if c.render + c.light == 0 {
+            return Err("a node takes at least one job class (slots must sum to at least 1)");
+        }
+        Ok(Self {
+            render: c.render,
+            light: c.light,
+        })
+    }
+}
+
+/// `capabilities.gpuCompute`. Closed set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GpuCompute {
+    /// Apple Metal (Apple silicon).
+    Mps,
+    /// NVIDIA CUDA.
+    Cuda,
+    None,
 }
 
 /// First message after connect — the worker introduces itself.
@@ -191,6 +240,10 @@ pub struct HeartbeatMessage {
         deserialize_with = "present_not_ready_reason"
     )]
     pub not_ready_reason: Option<NotReadyReason>,
+    /// Busy slots per class (0.1.0). Optional; older nodes send only
+    /// `current_job_count`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy: Option<SlotCounts>,
 }
 
 /// `heartbeat.notReadyReason`. Closed set; an unknown value (or null) is a
@@ -250,6 +303,9 @@ pub struct JobProgressMessage {
     /// optional.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frames_so_far: Option<u64>,
+    /// For a task job (0.1.0): items finished so far. Raw count, optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items_so_far: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -344,6 +400,78 @@ pub struct JobRejectedMessage {
     pub reason: RejectReason,
 }
 
+/// One item's result in [`TaskCompleteMessage`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskItemResult {
+    pub id: String,
+    pub ok: bool,
+    /// Short reason when `ok` is false (at most 500 characters).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "short_error"
+    )]
+    pub error: Option<String>,
+}
+
+fn short_error<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let v = String::deserialize(d)?;
+    if v.chars().count() > 500 {
+        return Err(DeError::custom("error is at most 500 characters"));
+    }
+    Ok(Some(v))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskMetrics {
+    /// Wall-clock time of the whole task on the node, milliseconds.
+    pub wall_ms: u64,
+    /// Items that finished with `ok: true`.
+    pub items_done: u64,
+}
+
+/// A task job finished (0.1.0): one entry per item, `ok: false` items carry
+/// a short error and uploaded nothing. Additive frame type.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", try_from = "TaskCompleteUnchecked")]
+pub struct TaskCompleteMessage {
+    pub tenant: String,
+    pub job_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    pub items: Vec<TaskItemResult>,
+    pub metrics: TaskMetrics,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskCompleteUnchecked {
+    tenant: String,
+    job_id: String,
+    #[serde(default)]
+    attempt: Option<u32>,
+    items: Vec<TaskItemResult>,
+    metrics: TaskMetrics,
+}
+
+impl TryFrom<TaskCompleteUnchecked> for TaskCompleteMessage {
+    type Error = &'static str;
+    fn try_from(u: TaskCompleteUnchecked) -> Result<Self, Self::Error> {
+        if u.items.is_empty() {
+            return Err("taskComplete carries at least one item");
+        }
+        Ok(Self {
+            tenant: u.tenant,
+            job_id: u.job_id,
+            attempt: u.attempt,
+            items: u.items,
+            metrics: u.metrics,
+        })
+    }
+}
+
 /// All worker → server messages, discriminated by the `type` field.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -356,6 +484,7 @@ pub enum WorkerMessage {
     JobFailed(JobFailedMessage),
     JobRejected(JobRejectedMessage),
     JobCanceledAck(JobCanceledAckMessage),
+    TaskComplete(TaskCompleteMessage),
 }
 
 // ── Server → worker ─────────────────────────────────────────────────────────
@@ -646,6 +775,183 @@ impl<'de> Deserialize<'de> for JobAssignMessage {
     }
 }
 
+/// A pinned, content-addressed download: sha256 (64 lowercase hex) plus a
+/// presigned GET.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", try_from = "PinnedArtifactUnchecked")]
+pub struct PinnedArtifact {
+    pub sha256: String,
+    pub get_url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PinnedArtifactUnchecked {
+    sha256: String,
+    get_url: String,
+}
+
+impl TryFrom<PinnedArtifactUnchecked> for PinnedArtifact {
+    type Error = &'static str;
+    fn try_from(u: PinnedArtifactUnchecked) -> Result<Self, Self::Error> {
+        if !is_sha256_hex(&u.sha256) {
+            return Err("sha256 must be 64 lowercase hex characters");
+        }
+        Ok(Self {
+            sha256: u.sha256,
+            get_url: u.get_url,
+        })
+    }
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// `taskAssign.slot`: tasks run in the light slot only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskSlot {
+    Light,
+}
+
+/// One input of a task: a presigned GET into the tenant's storage and the
+/// presigned PUTs its named outputs go to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskItem {
+    pub id: String,
+    pub input_get_url: String,
+    pub output_put_urls: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskBudget {
+    pub memory_mb: u32,
+    pub max_seconds: u32,
+}
+
+/// TASK ASSIGNMENT (0.1.0): a model task (for example a depth map for every
+/// photo of one listing), not a render. Same privacy rule as `jobAssign`:
+/// inputs come through presigned GETs into the tenant's storage, outputs go
+/// up through presigned PUTs into the tenant's storage, and the working
+/// folder is purged after the job. The node is task-agnostic: it runs the
+/// pinned runner package and hands it this frame on stdin. Mirrors
+/// `TaskAssignMessageSchema`; the same checks run on both sides.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", try_from = "TaskAssignUnchecked")]
+pub struct TaskAssignMessage {
+    pub tenant: String,
+    pub job_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    pub task: String,
+    pub slot: TaskSlot,
+    pub payload: PinnedArtifact,
+    pub weights: Vec<PinnedArtifact>,
+    pub items: Vec<TaskItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<std::collections::BTreeMap<String, String>>,
+    pub budget: TaskBudget,
+    pub purge_after: PurgeAfter,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskAssignUnchecked {
+    tenant: String,
+    job_id: String,
+    #[serde(default)]
+    attempt: Option<u32>,
+    task: String,
+    slot: TaskSlot,
+    payload: PinnedArtifact,
+    weights: Vec<PinnedArtifact>,
+    items: Vec<TaskItem>,
+    #[serde(default)]
+    params: Option<std::collections::BTreeMap<String, String>>,
+    budget: TaskBudget,
+    purge_after: PurgeAfter,
+}
+
+/// `name@version`: lowercase letters, digits, `.` and `-`, then `@` and digits.
+fn is_task_name(s: &str) -> bool {
+    let Some((name, version)) = s.rsplit_once('@') else {
+        return false;
+    };
+    let mut chars = name.bytes();
+    matches!(chars.next(), Some(b) if b.is_ascii_lowercase() || b.is_ascii_digit())
+        && chars.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+        && !version.is_empty()
+        && version.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Item id: 1 to 64 of `A-Z a-z 0-9 . _ -`.
+fn is_item_id(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Output name: a plain lowercase file name, 1 to 64 characters, never a path.
+fn is_output_name(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    (1..=64).contains(&s.len())
+        && matches!(bytes.next(), Some(b) if b.is_ascii_lowercase() || b.is_ascii_digit())
+        && bytes.all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+}
+
+impl TryFrom<TaskAssignUnchecked> for TaskAssignMessage {
+    type Error = String;
+    fn try_from(u: TaskAssignUnchecked) -> Result<Self, Self::Error> {
+        if !is_task_name(&u.task) {
+            return Err(format!("task {:?} is not name@version", u.task));
+        }
+        if u.weights.len() > 8 {
+            return Err("at most 8 weights artifacts".into());
+        }
+        if u.items.is_empty() || u.items.len() > 200 {
+            return Err("a task job carries 1 to 200 items".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for item in &u.items {
+            if !is_item_id(&item.id) {
+                return Err(format!("item id {:?} is not allowed", item.id));
+            }
+            if !seen.insert(item.id.as_str()) {
+                return Err("item ids must be unique within a task".into());
+            }
+            if item.output_put_urls.is_empty() {
+                return Err(format!("item {} has no outputs", item.id));
+            }
+            if let Some(bad) = item.output_put_urls.keys().find(|k| !is_output_name(k)) {
+                return Err(format!("output name {bad:?} is not a plain file name"));
+            }
+        }
+        if u.budget.memory_mb == 0 || u.budget.max_seconds == 0 {
+            return Err("the budget is a positive limit".into());
+        }
+        Ok(Self {
+            tenant: u.tenant,
+            job_id: u.job_id,
+            attempt: u.attempt,
+            task: u.task,
+            slot: u.slot,
+            payload: u.payload,
+            weights: u.weights,
+            items: u.items,
+            params: u.params,
+            budget: u.budget,
+            purge_after: u.purge_after,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CancelMessage {
@@ -682,6 +988,7 @@ pub enum ServerMessage {
     /// Boxed because it dwarfs every other variant — an unboxed jobAssign makes
     /// each `ServerMessage`, including a two-field ping, cost its full size.
     JobAssign(Box<JobAssignMessage>),
+    TaskAssign(Box<TaskAssignMessage>),
     Cancel(CancelMessage),
     Ping(PingMessage),
     UpdateAvailable(UpdateAvailableMessage),
@@ -794,6 +1101,7 @@ mod tests {
                 current_job_count: 0,
                 available: None,
                 not_ready_reason: None,
+                busy: None,
             })
         );
     }

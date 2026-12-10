@@ -25,6 +25,20 @@ export const PROTOCOL_VERSION = 2;
 
 // ── Worker → server ───────────────────────────────────────────────────────
 
+/**
+ * Job slots per class (0.1.0). A node holds at most `render` renders and at
+ * most `light` model tasks at once; the classes never borrow each other's
+ * slots. Measured on Mac-min-1 (M2, 8 GB, 2026-12-10): a render beside the
+ * small depth model was about 6 % slower, with about 1.3 GB free and no swap.
+ */
+export const SlotsSchema = z
+	.object({
+		render: z.number().int().nonnegative(),
+		light: z.number().int().nonnegative(),
+	})
+	.refine((s) => s.render + s.light >= 1, {message: 'a node takes at least one job class'});
+export type Slots = z.infer<typeof SlotsSchema>;
+
 /** First message after connect — the worker introduces itself. */
 export const RegisterMessageSchema = z.object({
 	type: z.literal('register'),
@@ -62,6 +76,21 @@ export const RegisterMessageSchema = z.object({
 		/** Node's OS/arch, for matching platform-specific payloads. */
 		os: z.string().optional(),
 		arch: z.string().optional(),
+		/**
+		 * How many jobs of each class this node runs AT ONCE (0.1.0): `render`
+		 * (Remotion renders, `jobAssign`) and `light` (small model tasks,
+		 * `taskAssign`). `{render: 1, light: 1}` = a render and a small task
+		 * side by side; `{render: 0, light: 1}` = a light-only node. Absent
+		 * (older nodes) = `{render: maxConcurrentJobs ?? 1, light: 0}`: such a
+		 * node never receives a task.
+		 */
+		slots: SlotsSchema.optional(),
+		/**
+		 * Which graphics compute model tasks can use: `mps` (Apple Metal),
+		 * `cuda` (NVIDIA), `none`. Probed by the node, not assumed. Absent
+		 * (older nodes) = unknown, treated as `none`.
+		 */
+		gpuCompute: z.enum(['mps', 'cuda', 'none']).optional(),
 	}),
 	/**
 	 * Why the node was away before this register, when it knows (`sleep`: the
@@ -98,6 +127,16 @@ export const HeartbeatMessageSchema = z.object({
 	 * Rust: NotReadyReason.
 	 */
 	notReadyReason: z.enum(['paused-here', 'nobody-logged-in', 'chrome-cannot-start', 'checking']).optional(),
+	/**
+	 * Busy slots per class (0.1.0), so dispatch never offers a class whose
+	 * slots are full. Optional; older nodes send only `currentJobCount`.
+	 */
+	busy: z
+		.object({
+			render: z.number().int().nonnegative(),
+			light: z.number().int().nonnegative(),
+		})
+		.optional(),
 });
 
 export const JobAcceptedMessageSchema = z.object({
@@ -132,6 +171,11 @@ export const JobProgressMessageSchema = z.object({
 	 */
 	elapsedMs: z.number().int().nonnegative().optional(),
 	framesSoFar: z.number().int().nonnegative().optional(),
+	/**
+	 * For a TASK job (`taskAssign`, 0.1.0): how many items are finished.
+	 * Raw count, never money, same contract as `framesSoFar`.
+	 */
+	itemsSoFar: z.number().int().nonnegative().optional(),
 });
 export type JobProgressMessage = z.infer<typeof JobProgressMessageSchema>;
 
@@ -214,6 +258,35 @@ export const JobRejectedMessageSchema = z.object({
 });
 export type JobRejectedMessage = z.infer<typeof JobRejectedMessageSchema>;
 
+/**
+ * A TASK job finished (0.1.0): one entry per item of the `taskAssign`, in
+ * any order. `ok: false` items carry a short `error`; their outputs were not
+ * uploaded. Dispatch decides what a partly failed job costs and whether it
+ * counts as complete. Additive frame: an older dispatch ignores the type.
+ */
+export const TaskCompleteMessageSchema = z.object({
+	type: z.literal('taskComplete'),
+	tenant: z.string(),
+	jobId: z.string(),
+	attempt: z.number().int().positive().optional(),
+	items: z
+		.array(
+			z.object({
+				id: z.string(),
+				ok: z.boolean(),
+				error: z.string().max(500).optional(),
+			}),
+		)
+		.min(1),
+	metrics: z.object({
+		/** Wall-clock time of the whole task on the node, milliseconds. */
+		wallMs: z.number().int().nonnegative(),
+		/** Items that finished with `ok: true`. */
+		itemsDone: z.number().int().nonnegative(),
+	}),
+});
+export type TaskCompleteMessage = z.infer<typeof TaskCompleteMessageSchema>;
+
 export const WorkerMessageSchema = z.discriminatedUnion('type', [
 	RegisterMessageSchema,
 	HeartbeatMessageSchema,
@@ -223,6 +296,7 @@ export const WorkerMessageSchema = z.discriminatedUnion('type', [
 	JobFailedMessageSchema,
 	JobRejectedMessageSchema,
 	JobCanceledAckMessageSchema,
+	TaskCompleteMessageSchema,
 ]);
 export type WorkerMessage = z.infer<typeof WorkerMessageSchema>;
 
@@ -364,6 +438,75 @@ export const JobAssignMessageSchema = z.object({
 	});
 export type JobAssignMessage = z.infer<typeof JobAssignMessageSchema>;
 
+/** A pinned, content-addressed download (sha256 + presigned GET). */
+export const PinnedArtifactSchema = z.object({
+	sha256: z.string().regex(/^[0-9a-f]{64}$/),
+	getUrl: z.string(),
+});
+export type PinnedArtifact = z.infer<typeof PinnedArtifactSchema>;
+
+const ITEM_ID = /^[A-Za-z0-9._-]{1,64}$/;
+const OUTPUT_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+/**
+ * TASK ASSIGNMENT (0.1.0) — a model task, not a render: for example a depth
+ * map for every photo of one listing. Same privacy rule as `jobAssign`:
+ * each item's input arrives through a presigned GET into the TENANT's
+ * storage, each output goes up through a presigned PUT into the tenant's
+ * storage, and the node purges its working folder after the job. Dispatch
+ * never holds the photos, only the links.
+ *
+ * - `task` names the task and its contract version (`depth-moge2-small@1`).
+ *   The node is task-agnostic: it runs the pinned runner package and hands
+ *   it this frame on stdin, as it does for renders.
+ * - `payload` is the task runner package; `weights` are model weights,
+ *   pinned and cached separately (like the browser for renders).
+ * - `items`: one per input (one photo each). One job per listing, so the
+ *   model loads once. Item ids are unique within the job.
+ * - `budget`: the memory the task may use and its time limit; the node
+ *   stops the task when either is exceeded.
+ * - `params`: task options as strings (closed per task, checked by the
+ *   runner).
+ *
+ * A new frame type: an older node does not know it and drops it, so
+ * dispatch must send it only to nodes that registered `slots.light >= 1`
+ * (0.1.0 and later).
+ */
+export const TaskAssignMessageSchema = z
+	.object({
+		type: z.literal('taskAssign'),
+		tenant: z.string(),
+		jobId: z.string(),
+		attempt: z.number().int().positive().optional(),
+		task: z.string().regex(/^[a-z0-9][a-z0-9.-]*@[0-9]+$/),
+		slot: z.literal('light'),
+		payload: PinnedArtifactSchema,
+		weights: z.array(PinnedArtifactSchema).max(8),
+		items: z
+			.array(
+				z.object({
+					id: z.string().regex(ITEM_ID),
+					inputGetUrl: z.string(),
+					outputPutUrls: z
+						.record(z.string().regex(OUTPUT_NAME), z.string())
+						.refine((o) => Object.keys(o).length >= 1, {message: 'an item has at least one output'}),
+				}),
+			)
+			.min(1)
+			.max(200),
+		params: z.record(z.string(), z.string()).optional(),
+		budget: z.object({
+			memoryMb: z.number().int().positive(),
+			maxSeconds: z.number().int().positive(),
+		}),
+		purgeAfter: z.literal(true),
+	})
+	.refine((t) => new Set(t.items.map((i) => i.id)).size === t.items.length, {
+		message: 'item ids must be unique within a task',
+		path: ['items'],
+	});
+export type TaskAssignMessage = z.infer<typeof TaskAssignMessageSchema>;
+
 export const CancelMessageSchema = z.object({
 	type: z.literal('cancel'),
 	tenant: z.string(),
@@ -392,6 +535,7 @@ export const UpdateAvailableMessageSchema = z.object({
 
 export const ServerMessageSchema = z.discriminatedUnion('type', [
 	JobAssignMessageSchema,
+	TaskAssignMessageSchema,
 	CancelMessageSchema,
 	PingMessageSchema,
 	UpdateAvailableMessageSchema,
