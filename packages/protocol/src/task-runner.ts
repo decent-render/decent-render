@@ -1,5 +1,7 @@
 import {z} from 'zod';
 
+import {ITEM_ID, MAX_TASK_ITEMS} from './limits.js';
+
 /**
  * TASK RUNNER CONTRACT v1 (decent 0.1.0) — between the node supervisor and a
  * task runner package (for example the depth runner). The render runner has
@@ -38,12 +40,12 @@ export const TASK_RUNNER_CONTRACT_VERSION = 1;
 export const TaskRunnerEventSchema = z.discriminatedUnion('type', [
 	z.object({
 		type: z.literal('progress'),
-		itemsDone: z.number().int().nonnegative(),
-		itemsTotal: z.number().int().positive(),
+		itemsDone: z.number().int().nonnegative().max(MAX_TASK_ITEMS),
+		itemsTotal: z.number().int().positive().max(MAX_TASK_ITEMS),
 	}),
 	z.object({
 		type: z.literal('item'),
-		id: z.string().min(1).max(64),
+		id: z.string().regex(ITEM_ID),
 		ok: z.boolean(),
 		error: z.string().max(500).optional(),
 		/** Milliseconds this item took, if the runner measured it. */

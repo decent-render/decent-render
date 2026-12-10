@@ -1535,6 +1535,10 @@ async fn run_session(
                                     // timeout (the light slot arrives in 0.1.0, P3).
                                     ServerMessage::TaskAssign(task) => {
                                         tracing::warn!(job_id = %task.job_id, task = %task.task, "refusing taskAssign: no light slot");
+                                        obs.log(LogLine::warn(format!(
+                                            "Task {} ({}) offered but refused — this node takes no model tasks",
+                                            task.job_id, task.task
+                                        )));
                                         let _ = worker_tx.send(WorkerMessage::JobRejected(JobRejectedMessage {
                                             tenant: task.tenant.clone(),
                                             job_id: task.job_id.clone(),

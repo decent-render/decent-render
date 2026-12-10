@@ -15,8 +15,9 @@ pub const TASK_RUNNER_CONTRACT_VERSION: u32 = 1;
 pub enum TaskRunnerEvent {
     #[serde(rename_all = "camelCase")]
     Progress {
+        #[serde(deserialize_with = "item_count")]
         items_done: u64,
-        #[serde(deserialize_with = "positive_u64")]
+        #[serde(deserialize_with = "positive_item_count")]
         items_total: u64,
     },
     #[serde(rename_all = "camelCase")]
@@ -30,11 +31,18 @@ pub enum TaskRunnerEvent {
             deserialize_with = "short_text"
         )]
         error: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present_millis"
+        )]
         ms: Option<u64>,
     },
     #[serde(rename_all = "camelCase")]
-    Done { wall_ms: u64 },
+    Done {
+        #[serde(deserialize_with = "millis")]
+        wall_ms: u64,
+    },
     #[serde(rename_all = "camelCase")]
     Error {
         kind: TaskErrorKind,
@@ -54,25 +62,50 @@ pub enum TaskErrorKind {
     Internal,
 }
 
-fn positive_u64<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+use crate::protocol::{is_plain_name, js_len, MAX_SAFE_INTEGER, MAX_TASK_ITEMS};
+
+fn item_count<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
     let v = u64::deserialize(d)?;
+    if v > MAX_TASK_ITEMS {
+        return Err(serde::de::Error::custom("at most 200 items"));
+    }
+    Ok(v)
+}
+
+fn positive_item_count<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    let v = item_count(d)?;
     if v == 0 {
         return Err(serde::de::Error::custom("itemsTotal is at least 1"));
     }
     Ok(v)
 }
 
+fn millis<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    let v = u64::deserialize(d)?;
+    if v > MAX_SAFE_INTEGER {
+        return Err(serde::de::Error::custom(
+            "larger than a JavaScript number holds exactly",
+        ));
+    }
+    Ok(v)
+}
+
+fn present_millis<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    millis(d).map(Some)
+}
+
 fn item_id<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     let v = String::deserialize(d)?;
-    let n = v.chars().count();
-    if !(1..=64).contains(&n) {
-        return Err(serde::de::Error::custom("item id is 1 to 64 characters"));
+    if !is_plain_name(&v) {
+        return Err(serde::de::Error::custom(
+            "item ids are plain lowercase names",
+        ));
     }
     Ok(v)
 }
 
 fn checked_text<E: serde::de::Error>(v: String) -> Result<String, E> {
-    if v.chars().count() > 500 {
+    if js_len(&v) > 500 {
         return Err(E::custom("at most 500 characters"));
     }
     Ok(v)

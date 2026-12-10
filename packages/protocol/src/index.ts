@@ -21,9 +21,16 @@
 
 import {z} from 'zod';
 
+import {ITEM_ID, MAX_BUSY, MAX_ID_LENGTH, MAX_SLOTS, MAX_TASK_ITEMS, MAX_URL_LENGTH, OUTPUT_NAME} from './limits.js';
+
+export * from './limits.js';
+
 export const PROTOCOL_VERSION = 2;
 
 // ── Worker → server ───────────────────────────────────────────────────────
+
+const PARAM_KEY = /^[A-Za-z0-9_]{1,64}$/;
+const url = z.string().max(MAX_URL_LENGTH);
 
 /**
  * Job slots per class (0.1.0). A node holds at most `render` renders and at
@@ -33,8 +40,8 @@ export const PROTOCOL_VERSION = 2;
  */
 export const SlotsSchema = z
 	.object({
-		render: z.number().int().nonnegative(),
-		light: z.number().int().nonnegative(),
+		render: z.number().int().nonnegative().max(MAX_SLOTS),
+		light: z.number().int().nonnegative().max(MAX_SLOTS),
 	})
 	.refine((s) => s.render + s.light >= 1, {message: 'a node takes at least one job class'});
 export type Slots = z.infer<typeof SlotsSchema>;
@@ -133,8 +140,8 @@ export const HeartbeatMessageSchema = z.object({
 	 */
 	busy: z
 		.object({
-			render: z.number().int().nonnegative(),
-			light: z.number().int().nonnegative(),
+			render: z.number().int().nonnegative().max(MAX_BUSY),
+			light: z.number().int().nonnegative().max(MAX_BUSY),
 		})
 		.optional(),
 	/**
@@ -184,7 +191,7 @@ export const JobProgressMessageSchema = z.object({
 	 * For a TASK job (`taskAssign`, 0.1.0): how many items are finished.
 	 * Raw count, never money, same contract as `framesSoFar`.
 	 */
-	itemsSoFar: z.number().int().nonnegative().optional(),
+	itemsSoFar: z.number().int().nonnegative().max(MAX_TASK_ITEMS).optional(),
 });
 export type JobProgressMessage = z.infer<typeof JobProgressMessageSchema>;
 
@@ -275,23 +282,24 @@ export type JobRejectedMessage = z.infer<typeof JobRejectedMessageSchema>;
  */
 export const TaskCompleteMessageSchema = z.object({
 	type: z.literal('taskComplete'),
-	tenant: z.string(),
-	jobId: z.string(),
-	attempt: z.number().int().positive().optional(),
+	tenant: z.string().max(MAX_ID_LENGTH),
+	jobId: z.string().max(MAX_ID_LENGTH),
+	attempt: z.number().int().positive().max(4294967295).optional(),
 	items: z
 		.array(
 			z.object({
-				id: z.string(),
+				id: z.string().regex(ITEM_ID),
 				ok: z.boolean(),
 				error: z.string().max(500).optional(),
 			}),
 		)
-		.min(1),
+		.min(1)
+		.max(MAX_TASK_ITEMS),
 	metrics: z.object({
 		/** Wall-clock time of the whole task on the node, milliseconds. */
 		wallMs: z.number().int().nonnegative(),
 		/** Items that finished with `ok: true`. */
-		itemsDone: z.number().int().nonnegative(),
+		itemsDone: z.number().int().nonnegative().max(MAX_TASK_ITEMS),
 	}),
 });
 export type TaskCompleteMessage = z.infer<typeof TaskCompleteMessageSchema>;
@@ -450,12 +458,10 @@ export type JobAssignMessage = z.infer<typeof JobAssignMessageSchema>;
 /** A pinned, content-addressed download (sha256 + presigned GET). */
 export const PinnedArtifactSchema = z.object({
 	sha256: z.string().regex(/^[0-9a-f]{64}$/),
-	getUrl: z.string(),
+	getUrl: url,
 });
 export type PinnedArtifact = z.infer<typeof PinnedArtifactSchema>;
 
-const ITEM_ID = /^[A-Za-z0-9._-]{1,64}$/;
-const OUTPUT_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
 /**
  * TASK ASSIGNMENT (0.1.0) — a model task, not a render: for example a depth
@@ -477,17 +483,19 @@ const OUTPUT_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
  * - `params`: task options as strings (closed per task, checked by the
  *   runner).
  *
- * A new frame type: an older node does not know it and drops it, so
- * dispatch must send it only to nodes that registered `slots.light >= 1`
- * (0.1.0 and later).
+ * A new frame type: an older node cannot parse it; it logs the frame
+ * (with every link redacted from 0.1.0 on, NOT on older nodes) and sends
+ * nothing back, so the job would wait for its lease to time out. Dispatch
+ * must therefore send it only to nodes that registered `slots.light >= 1`
+ * (0.1.0 and later); that gate is the real protection.
  */
 export const TaskAssignMessageSchema = z
 	.object({
 		type: z.literal('taskAssign'),
-		tenant: z.string(),
-		jobId: z.string(),
-		attempt: z.number().int().positive().optional(),
-		task: z.string().regex(/^[a-z0-9][a-z0-9.-]*@[0-9]+$/),
+		tenant: z.string().max(MAX_ID_LENGTH),
+		jobId: z.string().max(MAX_ID_LENGTH),
+		attempt: z.number().int().positive().max(4294967295).optional(),
+		task: z.string().max(MAX_ID_LENGTH).regex(/^[a-z0-9][a-z0-9.-]*@[0-9]+$/),
 		slot: z.literal('light'),
 		payload: PinnedArtifactSchema,
 		weights: z.array(PinnedArtifactSchema).max(8),
@@ -495,18 +503,25 @@ export const TaskAssignMessageSchema = z
 			.array(
 				z.object({
 					id: z.string().regex(ITEM_ID),
-					inputGetUrl: z.string(),
+					inputGetUrl: url,
 					outputPutUrls: z
-						.record(z.string().regex(OUTPUT_NAME), z.string())
-						.refine((o) => Object.keys(o).length >= 1, {message: 'an item has at least one output'}),
+						.record(z.string().regex(OUTPUT_NAME), url)
+						.refine((o) => Object.keys(o).length >= 1 && Object.keys(o).length <= 8, {
+							message: 'an item has 1 to 8 outputs',
+						}),
 				}),
 			)
 			.min(1)
-			.max(200),
-		params: z.record(z.string(), z.string()).optional(),
+			.max(MAX_TASK_ITEMS),
+		params: z
+			.record(z.string().regex(PARAM_KEY), z.string().max(1024))
+			.refine((p) => Object.keys(p).length <= 32, {message: 'at most 32 params'})
+			.optional(),
 		budget: z.object({
-			memoryMb: z.number().int().positive(),
-			maxSeconds: z.number().int().positive(),
+			/** At most 1 TiB; real budgets are a few GB. */
+			memoryMb: z.number().int().positive().max(1_048_576),
+			/** At most one day. */
+			maxSeconds: z.number().int().positive().max(86_400),
 		}),
 		purgeAfter: z.literal(true),
 	})

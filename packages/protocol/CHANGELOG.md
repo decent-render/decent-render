@@ -30,10 +30,20 @@ itself is governed by `fixtures/v2.json` (the shared Rust⇄TS contract).
     environment allowlist) and the NDJSON events it reports (`progress`,
     `item`, `done`, `error` with a closed `kind`). Rust mirror:
     `supervisor-core/src/task_runner.rs`.
-  - Shared fixtures: 9 accept cases and 12 rejects (slots summing to 0,
-    unknown gpuCompute, duplicate item ids, no items, item without outputs,
-    bad task name, render slot, purgeAfter false, malformed sha256, zero
-    budget, an output name that is a path).
+  - Shared fixtures: 9 accept cases and 36 rejects for the new frames, and
+    8 accept and 13 reject cases for the task runner contract.
+  - **Bounds shared with Rust** (`limits.ts`, mirrored in `protocol.rs`), so
+    both sides refuse the same frames (an independent review found 10
+    divergences before this): slots at most 16 per class, busy counts at
+    most 1000, at most 200 items, URLs at most 4096 and ids at most 128
+    characters, 1 to 8 outputs per item, at most 32 params (word keys,
+    values up to 1024), memory budget at most 1048576 MB, time budget at
+    most one day, attempts 1-based. Every new optional field is absent or a
+    value, never null. Item ids and output names are plain lowercase names
+    (never `.` or `..`, no case collisions). Text lengths count UTF-16 units
+    on both sides.
+  - The node redacts every `*Url` and `*Urls` field when it logs a frame it
+    could not parse (presigned links are credentials).
 
 ## [0.2.2] — 2026-12-09
 
