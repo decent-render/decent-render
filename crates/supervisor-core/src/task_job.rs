@@ -98,6 +98,8 @@ pub struct TaskLimits {
     /// Installed memory, for the memory guard's limit (`None`: the limit
     /// is twice the budget alone).
     pub physical_memory: Option<u64>,
+    /// No stdout line for this long stops the task (tests shorten it).
+    pub silence: Duration,
 }
 
 impl TaskLimits {
@@ -108,6 +110,7 @@ impl TaskLimits {
             gpu_compute,
             sample_interval: SAMPLE_INTERVAL,
             physical_memory: crate::capabilities::physical_memory_bytes(),
+            silence: SILENCE_TIMEOUT,
         }
     }
 }
@@ -492,6 +495,10 @@ async fn drive(
     let deadline_after = budget.min(limits.wall_clock);
     let deadline = tokio::time::sleep(deadline_after);
     tokio::pin!(deadline);
+    // One silence timer, reset only when a line arrives (a timeout built
+    // inside the select would restart with every sample and never fire).
+    let silence = tokio::time::sleep(limits.silence);
+    tokio::pin!(silence);
     let mut sampler = tokio::time::interval(limits.sample_interval);
     sampler.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let memory_limit = memory_limit_bytes(assign.budget.memory_mb, limits.physical_memory);
@@ -550,12 +557,15 @@ async fn drive(
                     )));
                 }
             }
-            line = tokio::time::timeout(SILENCE_TIMEOUT, lines.next_line()) => {
+            _ = &mut silence => {
+                return Err(Stopped::new("the task runner went silent"));
+            }
+            line = lines.next_line() => {
+                silence.as_mut().reset(tokio::time::Instant::now() + limits.silence);
                 let line = match line {
-                    Err(_) => return Err(Stopped::new("the task runner went silent")),
-                    Ok(Err(_)) => return Err(Stopped::new("reading the task runner's output failed")),
-                    Ok(Ok(None)) => break,
-                    Ok(Ok(Some(line))) => line,
+                    Err(_) => return Err(Stopped::new("reading the task runner's output failed")),
+                    Ok(None) => break,
+                    Ok(Some(line)) => line,
                 };
                 let Some(event) = parse_line(&line) else {
                     ignored_lines += 1;

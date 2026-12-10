@@ -4959,3 +4959,41 @@ async fn the_memory_guard_stops_a_task_over_its_budget() {
     assert!(job_workdirs("job-memory").is_empty());
     let _ = std::fs::remove_dir_all(task_dir);
 }
+
+/// Review of 0.1.0: the silence limit must fire even though the memory
+/// sampler wakes the loop every few milliseconds (a timeout rebuilt inside
+/// the select restarted on every sample and never fired).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_silent_task_runner_is_stopped_despite_the_sampler() {
+    let _serial = crate::tests_support::PROCESS_TREE_TESTS.lock().await;
+    let task_sha = test_sha("silent-task");
+    let task_dir = seed_fake_task_runner(
+        &task_sha,
+        "#!/bin/sh\nread -r f\necho '{\"type\":\"progress\",\"itemsDone\":0,\"itemsTotal\":1}'\nexec sleep 30\n",
+    );
+    let assign: crate::protocol::TaskAssignMessage =
+        serde_json::from_str(&task_assign_json("job-silent", &task_sha, &["p1"], 1000)).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_cancel, cancel_rx) = tokio::sync::oneshot::channel();
+    let mut limits = crate::task_job::TaskLimits::for_node(crate::protocol::GpuCompute::Mps);
+    limits.sample_interval = Duration::from_millis(50);
+    limits.silence = Duration::from_millis(600);
+    let started = Instant::now();
+    let outcome = crate::task_job::run_task(assign, cancel_rx, tx, limits).await;
+    assert_eq!(outcome, JobOutcome::Failed);
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "took {:?}",
+        started.elapsed()
+    );
+    let mut reason = None;
+    while let Ok(frame) = rx.try_recv() {
+        if let WorkerMessage::JobFailed(f) = frame {
+            reason = Some(f.reason);
+        }
+    }
+    assert_eq!(reason.as_deref(), Some("the task runner went silent"));
+    assert!(job_workdirs("job-silent").is_empty());
+    let _ = std::fs::remove_dir_all(task_dir);
+}

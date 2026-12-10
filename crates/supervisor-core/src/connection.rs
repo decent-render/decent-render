@@ -1703,7 +1703,13 @@ async fn run_session(
                                             // sweep as well. D-11: on the blocking pool.
                                             {
                                                 *protected_keys = job.cache_keys.clone();
-                                                let sweep_keys = protected_keys.clone();
+                                                let mut sweep_keys = protected_keys.clone();
+                                                // SLOTS: the other slot's job is still
+                                                // running on its artifacts; protect them.
+                                                let other = if is_task { &in_flight } else { &in_flight_task };
+                                                if let Some(other) = other {
+                                                    sweep_keys.extend(other.cache_keys.iter().cloned());
+                                                }
                                                 let sweep = tokio::task::spawn_blocking(
                                                     move || crate::cache::sweep_node_caches(&sweep_keys),
                                                 )

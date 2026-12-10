@@ -48,6 +48,10 @@ The format follows Keep a Changelog and semantic versioning.
   13 seconds, because the node said "not available" only at its next
   periodic heartbeat. Now any change in readiness is sent at once, and
   before the hand-back itself.
+- **A render that stops talking is stopped after 2 minutes again.** The
+  silence limit restarted every time the node checked the job's disk use
+  (every 2 seconds), so it never fired, and a stuck render held the Mac
+  until the one-hour limit. Found in review on 2026-12-10.
 - **Logging in brings a blocked Mac back at once.** After the operator
   logged in, the node waited up to five minutes for its next Chrome check.
   While blocked it now looks for a desktop session every 5 seconds and

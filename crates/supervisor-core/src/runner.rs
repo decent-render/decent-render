@@ -1058,6 +1058,11 @@ async fn run_job_inner(
     // 1% of one core. A tighter interval would buy at most one interval of
     // overrun (a runaway writes hundreds of MB/s regardless); a looser one
     // widens the damage window before the node's disk fills. 2s is the knee.
+    // Silence: ONE timer, reset only when a line arrives. A timeout built
+    // inside the select restarted with every disk sample (every 2 s) and
+    // so never fired (review of 0.1.0, 2026-12-10).
+    let silence = tokio::time::sleep(SILENCE_TIMEOUT);
+    tokio::pin!(silence);
     let mut disk_sampler = tokio::time::interval(WORKDIR_SAMPLE_INTERVAL);
     disk_sampler.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -1117,15 +1122,16 @@ async fn run_job_inner(
                 tracing::info!(job_id = %assign.job_id, purged = !purged_path.exists(), "runner canceled and workdir purged");
                 return Err(anyhow!("Render canceled by dispatch"));
             }
-            line = tokio::time::timeout(SILENCE_TIMEOUT, lines.next_line()) => {
+            _ = &mut silence => {
+                terminate_child(&mut child, browser_pidfile.as_deref()).await;
+                drop(workdir);
+                tracing::warn!(job_id = %assign.job_id, purged = !purged_path.exists(), "runner silent and workdir purged");
+                return Err(anyhow!("runner silent"));
+            }
+            line = lines.next_line() => {
+                silence.as_mut().reset(tokio::time::Instant::now() + SILENCE_TIMEOUT);
                 let line = match line {
-                    Err(_) => {
-                        terminate_child(&mut child, browser_pidfile.as_deref()).await;
-                        drop(workdir);
-                        tracing::warn!(job_id = %assign.job_id, purged = !purged_path.exists(), "runner silent and workdir purged");
-                        return Err(anyhow!("runner silent"));
-                    }
-                    Ok(Err(e)) => {
+                    Err(e) => {
                         // ITEM 4: the stdout pipe failed, not the runner —
                         // the child may still be running and writing into
                         // the workdir. Kill it BEFORE `Drop` purges the
@@ -1133,8 +1139,8 @@ async fn run_job_inner(
                         terminate_child(&mut child, browser_pidfile.as_deref()).await;
                         return Err(anyhow!(e).context("runner stdout read failed"));
                     }
-                    Ok(Ok(None)) => break,
-                    Ok(Ok(Some(line))) => line,
+                    Ok(None) => break,
+                    Ok(Some(line)) => line,
                 };
                 let event: RunnerEvent = match serde_json::from_str(&line) {
                     Ok(event) => event,
