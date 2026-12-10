@@ -24,7 +24,11 @@ import {spawn, spawnSync} from 'node:child_process';
 import {serve} from './serve.ts';
 
 const root = path.resolve(import.meta.dir, '..');
-const benchDir = path.join(root, '.bench');
+// DECENT_BENCH_DIR: where bundle.tar.gz and outputs live. A `bun build
+// --compile` binary has no real source folder (import.meta.dir is virtual),
+// so the compiled bench copied to a node needs it (2026-12-10, render beside
+// depth on Mac-min-1).
+const benchDir = process.env.DECENT_BENCH_DIR ?? path.join(root, '.bench');
 // --payload-root points the harness at an extracted production payload
 // (decent-render-runner + remotion-binaries/), so a tarball built by farm-web's
 // publish script can be verified before it is published.
