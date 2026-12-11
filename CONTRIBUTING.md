@@ -8,7 +8,8 @@ part of the contribution contract.
 
 - Apple Silicon macOS for node/launchd and real-render validation
 - Stable Rust toolchain with Cargo
-- Bun 1.3+
+- Bun at the version in `.bun-version` (CI installs exactly that version; use
+  it when you refresh a `bun.lock`, so the lockfile matches what CI reads)
 - Xcode command-line tools
 - Tauri system prerequisites only when changing `apps/decent-app`
 
