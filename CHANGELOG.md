@@ -8,6 +8,20 @@ The format follows Keep a Changelog and semantic versioning.
 
 ## [Unreleased]
 
+## [0.0.19] - 2026-12-11
+
+### Fixed
+
+- **Renders run at full speed as a service: about 3x faster on a Mac.** The
+  service `decent install` writes had no `ProcessType`, so macOS applied its
+  default background limits and throttled the node's CPU and I/O. On
+  Mac-min-1 (M2) the same 15 s KOMMERZ video took 106-115 s as the installed
+  service and 34 s at full speed. New installs set `ProcessType Interactive`.
+  An existing install keeps its old service file until it is reinstalled:
+  `decent doctor` now warns about it and prints the command
+  (`sudo decent install --system` for a system service, `decent install`
+  otherwise).
+
 ## [0.0.18] - 2026-12-10
 
 ### Fixed

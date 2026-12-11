@@ -2145,6 +2145,23 @@ mod log_file_tests {
     #[test]
     fn log_check_levels() {
         assert_eq!(log_check_from(false, 0, 0).level, Level::Warn);
+        // THROTTLE: an old plist warns with the right reinstall command.
+        let old = "<key>KeepAlive</key>\n    <true/>";
+        let w = throttle_check_from(Some((old, true))).unwrap();
+        assert_eq!(w.level, Level::Warn);
+        assert!(
+            w.detail.contains("sudo decent install --system"),
+            "{}",
+            w.detail
+        );
+        let w = throttle_check_from(Some((old, false))).unwrap();
+        assert!(w.detail.contains("`decent install`"), "{}", w.detail);
+        let new = "<key>ProcessType</key>\n    <string>Interactive</string>";
+        assert_eq!(
+            throttle_check_from(Some((new, true))).unwrap().level,
+            Level::Ok
+        );
+        assert!(throttle_check_from(None).is_none());
         assert_eq!(log_check_from(true, 0o644, 10).level, Level::Warn);
         assert!(log_check_from(true, 0o644, 10).detail.contains("644"));
         let ok = log_check_from(true, 0o600, 4096);
@@ -2479,6 +2496,34 @@ fn daemon_check() -> Check {
     }
 }
 
+/// THROTTLE (2026-12-11): a service plist written before 0.0.19 has no
+/// `ProcessType`, so macOS throttles the node and renders take about three
+/// times longer (Mac-min-1: 106-115 s against 34 s). WARN with the reinstall
+/// command; None when the node is not installed.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn throttle_check_from(plist: Option<(&str, bool)>) -> Option<Check> {
+    let (text, system) = plist?;
+    if text.contains("<key>ProcessType</key>") && text.contains("<string>Interactive</string>") {
+        return Some(Check {
+            name: "speed",
+            level: Level::Ok,
+            detail: "macOS runs the node at full speed (ProcessType Interactive)".into(),
+        });
+    }
+    let fix = if system {
+        "sudo decent install --system"
+    } else {
+        "decent install"
+    };
+    Some(Check {
+        name: "speed",
+        level: Level::Warn,
+        detail: format!(
+            "macOS throttles this node (service installed before 0.0.19): renders take about 3x longer. Fix: `{fix}`"
+        ),
+    })
+}
+
 fn status_file_check() -> Check {
     match read_daemon_snapshot() {
         Some(snap) if snap.is_fresh() => Check {
@@ -2686,6 +2731,10 @@ async fn run_doctor() -> i32 {
     let checks = {
         let mut checks = checks;
         checks.extend(unattended_checks(&MacFacts::read()));
+        let plist = service::installed_plist();
+        checks.extend(throttle_check_from(
+            plist.as_ref().map(|(t, sys)| (t.as_str(), *sys)),
+        ));
         checks
     };
     for check in &checks {

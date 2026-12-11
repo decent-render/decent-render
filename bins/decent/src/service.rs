@@ -69,7 +69,7 @@ pub const fn manager_name() -> &'static str {
 
 pub use imp::{install, manual_restart_hint, pause, restart, resume, state, uninstall};
 #[cfg(target_os = "macos")]
-pub use imp::{install_system, run_as_admin, system_installed, SYSTEM_PLIST};
+pub use imp::{install_system, installed_plist, run_as_admin, system_installed, SYSTEM_PLIST};
 
 /// One systemd ExecStart argument, double-quoted per systemd.syntax: `\`
 /// and `"` are backslash-escaped inside the quotes, and a literal `%` is
@@ -227,6 +227,18 @@ mod imp {
     /// True when this machine runs the node as a LaunchDaemon.
     pub fn system_installed() -> bool {
         Path::new(SYSTEM_PLIST).exists()
+    }
+
+    /// The installed service plist (system first, then the user agent) and
+    /// whether it is the system one. None when the node is not installed.
+    pub fn installed_plist() -> Option<(String, bool)> {
+        if let Ok(text) = std::fs::read_to_string(SYSTEM_PLIST) {
+            return Some((text, true));
+        }
+        let agent = unit_path().ok()?;
+        std::fs::read_to_string(agent)
+            .ok()
+            .map(|text| (text, false))
     }
 
     /// The LaunchDaemon plist: the agent plist plus `UserName`, `GroupName`
@@ -407,6 +419,12 @@ mod imp {
     pub(super) const LAUNCHD_PATH: &str =
         "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin";
 
+    /// `ProcessType Interactive` (2026-12-11): without a ProcessType launchd
+    /// applies its default resource limits to the job and throttles its CPU
+    /// and I/O. Measured on Mac-min-1 (M2): the same 15 s KOMMERZ render took
+    /// 106-115 s as a default launchd job and 34 s as an Interactive one,
+    /// which is exactly the gap between farm jobs and the bench. A render node
+    /// is the machine's main work, so it must not be throttled.
     fn build_plist(exe: &Path, dispatch_url: &str, log_path: &Path) -> String {
         let exe_str = exe.to_string_lossy();
         let mut args = String::new();
@@ -435,6 +453,8 @@ mod imp {
     <true/>
     <key>KeepAlive</key>
     <true/>
+    <key>ProcessType</key>
+    <string>Interactive</string>
     <key>ExitTimeOut</key>
     <integer>30</integer>
     <key>StandardOutPath</key>
@@ -1415,6 +1435,11 @@ mod tests {
         );
         assert!(text.contains(&format!("<string>{}</string>", imp::LAUNCHD_PATH)));
         assert!(text.contains("<key>KeepAlive</key>") && text.contains("<key>RunAtLoad</key>"));
+        // Not throttled by macOS (2026-12-11): both the agent and the daemon.
+        assert!(
+            text.contains("<key>ProcessType</key>\n    <string>Interactive</string>"),
+            "{text}"
+        );
         assert!(text.contains("<string>--allow-real-jobs</string>"));
         // A valid plist: plutil ships with every Mac.
         let dir = std::env::temp_dir().join(format!("sysplist-{}", std::process::id()));
