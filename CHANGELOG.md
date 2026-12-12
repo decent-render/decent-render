@@ -21,6 +21,10 @@ The format follows Keep a Changelog and semantic versioning.
   `decent doctor` now warns about it and prints the command
   (`sudo decent install --system` for a system service, `decent install`
   otherwise).
+  Measured on the farm after the fix on Mac-min-1: the Fleet page's Test
+  render took 8 s on the machine, 24 s before.
+- `decent status`, `decent doctor` and `decent logs` piped into `head` end
+  quietly instead of panicking with "failed printing to stdout: Broken pipe".
 
 ## [0.0.18] - 2026-12-10
 

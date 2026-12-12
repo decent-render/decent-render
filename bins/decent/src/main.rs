@@ -1234,6 +1234,21 @@ fn build_register(token: &str) -> RegisterMessage {
     }
 }
 
+/// `decent status | head -4` panicked with "failed printing to stdout:
+/// Broken pipe" once `head` had its lines: Rust ignores SIGPIPE, so the next
+/// `println!` fails and panics. For the commands that only print, take the
+/// default action back and end quietly, like any other CLI tool. Never for
+/// `start` or the TUI: there a broken socket must stay an error to handle,
+/// not a signal that ends the node.
+fn restore_default_sigpipe() {
+    #[cfg(unix)]
+    // SAFETY: setting a signal disposition to SIG_DFL before any thread
+    // writes to a pipe; no handler code runs.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
@@ -1248,6 +1263,12 @@ async fn main() -> anyhow::Result<()> {
     // leftover text on exit. Skip the subscriber in TUI mode — the connection
     // loop emits its events via the obs.log() channel, which the TUI renders
     // directly, so nothing important is lost.
+    if matches!(
+        command,
+        Command::Status | Command::Doctor | Command::Logs { .. }
+    ) {
+        restore_default_sigpipe();
+    }
     if !matches!(command, Command::Tui { .. }) {
         // Colour only on a terminal: under launchd/systemd stdout is the
         // daemon log file, and escape codes there make `decent logs`, grep
