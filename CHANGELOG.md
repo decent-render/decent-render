@@ -8,6 +8,43 @@ The format follows Keep a Changelog and semantic versioning.
 
 ## [Unreleased]
 
+## [0.0.20] - 2026-12-12
+
+### Fixed
+
+- `decent install --system` on a Mac that already runs the node: it now waits until launchd has unloaded the old service before loading the new one, and retries once. Before, it loaded straight away while the old node was still stopping and failed with `launchctl bootstrap system failed: Bootstrap failed: 5: Input/output error`. The service file is also set to root:wheel and checked with `plutil -lint` before it is loaded, and a failure now says what is wrong and what to run.
+
+## [0.0.19] - 2026-12-11
+
+### Fixed
+
+- **Renders run at full speed as a service: about 3x faster on a Mac.** The
+  service `decent install` writes had no `ProcessType`, so macOS applied its
+  default background limits and throttled the node's CPU and I/O. On
+  Mac-min-1 (M2) the same 15 s KOMMERZ video took 106-115 s as the installed
+  service and 34 s at full speed. New installs set `ProcessType Interactive`.
+  An existing install keeps its old service file until it is reinstalled:
+  `decent doctor` now warns about it and prints the command
+  (`sudo decent install --system` for a system service, `decent install`
+  otherwise).
+  Measured on the farm after the fix on Mac-min-1: the Fleet page's Test
+  render took 8 s on the machine, 24 s before.
+- `decent status`, `decent doctor` and `decent logs` piped into `head` end
+  quietly instead of panicking with "failed printing to stdout: Broken pipe".
+
+## [0.0.18] - 2026-12-10
+
+### Fixed
+
+- **A node no longer drops off the farm when dispatch restarts.** On
+  2026-12-10 a dispatch redeploy closed Mac-min-1's connection; the node let
+  go of its stay-awake hold while it reconnected, the idle Mac slept within
+  seconds, and the connect it had started never returned after the Mac woke:
+  the node showed "Connecting" with no log line until it was restarted by
+  hand. Now the stay-awake hold is kept across reconnects for up to 10
+  minutes (a pause still releases it at once), and every connect attempt
+  gives up after 30 s and is retried like any unreachable dispatch.
+
 ## [0.0.17] - 2026-12-10
 
 ### Fixed

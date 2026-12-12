@@ -27,7 +27,8 @@ updates:
   # published-package behavior and deserve individual review. Security
   # updates are never silenced. NOTE: dependabot cannot write bun.lock —
   # every npm PR must be landed together with a regenerated lockfile (see
-  # the packet-21 receipt); CI installs with --frozen-lockfile.
+  # the packet-21 receipt); CI installs with --frozen-lockfile, using the
+  # Bun version in /.bun-version, so regenerate the lockfile with that version.
   - package-ecosystem: npm
     directory: /packages/protocol
     schedule:

@@ -69,7 +69,7 @@ pub const fn manager_name() -> &'static str {
 
 pub use imp::{install, manual_restart_hint, pause, restart, resume, state, uninstall};
 #[cfg(target_os = "macos")]
-pub use imp::{install_system, run_as_admin, system_installed, SYSTEM_PLIST};
+pub use imp::{install_system, installed_plist, run_as_admin, system_installed, SYSTEM_PLIST};
 
 /// One systemd ExecStart argument, double-quoted per systemd.syntax: `\`
 /// and `"` are backslash-escaped inside the quotes, and a literal `%` is
@@ -229,6 +229,18 @@ mod imp {
         Path::new(SYSTEM_PLIST).exists()
     }
 
+    /// The installed service plist (system first, then the user agent) and
+    /// whether it is the system one. None when the node is not installed.
+    pub fn installed_plist() -> Option<(String, bool)> {
+        if let Ok(text) = std::fs::read_to_string(SYSTEM_PLIST) {
+            return Some((text, true));
+        }
+        let agent = unit_path().ok()?;
+        std::fs::read_to_string(agent)
+            .ok()
+            .map(|text| (text, false))
+    }
+
     /// The LaunchDaemon plist: the agent plist plus `UserName`, `GroupName`
     /// and `HOME` (launchd does not set HOME for daemons, and the CLI finds
     /// its token through it).
@@ -273,6 +285,36 @@ mod imp {
         out.status
             .success()
             .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// How long install waits for a stopped service to be unloaded: the
+    /// plist's ExitTimeOut (30 s) plus room for launchd to clean up.
+    const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(40);
+
+    /// Does launchd know this service target (`system/<label>`,
+    /// `gui/<uid>/<label>`)?
+    fn launchctl_has(target: &str) -> bool {
+        std::process::Command::new("launchctl")
+            .args(["print", target])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    /// Poll `done` every 250 ms until it is true or `timeout` passes.
+    /// Returns whether it became true.
+    pub(super) fn wait_until(timeout: std::time::Duration, mut done: impl FnMut() -> bool) -> bool {
+        let start = std::time::Instant::now();
+        loop {
+            if done() {
+                return true;
+            }
+            if start.elapsed() >= timeout {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
     }
 
     /// The running daemon's pid from `launchctl print` (`pid = 123`).
@@ -347,9 +389,16 @@ mod imp {
         let agent = home
             .join("Library/LaunchAgents")
             .join(format!("{LABEL}.plist"));
+        let gui_target = format!("gui/{uid}/{LABEL}");
         let _ = std::process::Command::new("launchctl")
-            .args(["bootout", &format!("gui/{uid}/{LABEL}")])
+            .args(["bootout", &gui_target])
             .output();
+        if !wait_until(STOP_WAIT, || !launchctl_has(&gui_target)) {
+            notes.push(format!(
+                "The login-session agent was still stopping after {} s.",
+                STOP_WAIT.as_secs()
+            ));
+        }
         if agent.exists() {
             std::fs::remove_file(&agent)?;
             notes.push(format!(
@@ -358,21 +407,65 @@ mod imp {
             ));
         }
         let xml = build_system_plist(&spec.exe, &spec.dispatch_url, &spec.log_path, user, home);
-        let _ = std::process::Command::new("launchctl")
-            .args(["bootout", &format!("system/{LABEL}")])
-            .output();
+        // A reinstall: stop the running daemon and WAIT until launchd has let
+        // go of it. `bootout` returns while the node is still draining (it
+        // may take up to the plist's ExitTimeOut); a bootstrap before then
+        // finds the label still loaded and fails with "5: Input/output
+        // error" (seen on a fleet Mac upgrading to 0.0.19, 2026-12-12).
+        let system_target = format!("system/{LABEL}");
+        let stop_system = || {
+            let _ = std::process::Command::new("launchctl")
+                .args(["bootout", &system_target])
+                .output();
+            wait_until(STOP_WAIT, || !launchctl_has(&system_target))
+        };
+        stop_system();
         let path = Path::new(SYSTEM_PLIST);
         std::fs::write(path, xml)?;
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))?;
+            // launchd refuses a daemon plist not owned by root:wheel; an
+            // existing file keeps its old owner through a rewrite.
+            std::os::unix::fs::chown(path, Some(0), Some(0))?;
         }
-        let boot = std::process::Command::new("launchctl")
-            .args(["bootstrap", "system", SYSTEM_PLIST])
+        let lint = std::process::Command::new("/usr/bin/plutil")
+            .args(["-lint", SYSTEM_PLIST])
             .output()?;
-        if !boot.status.success() {
+        if !lint.status.success() {
             anyhow::bail!(
-                "launchctl bootstrap system failed: {}",
+                "The service file {SYSTEM_PLIST} is not a valid plist: {}",
+                String::from_utf8_lossy(&lint.stdout).trim()
+            );
+        }
+        let bootstrap = || {
+            std::process::Command::new("launchctl")
+                .args(["bootstrap", "system", SYSTEM_PLIST])
+                .output()
+        };
+        let mut boot = bootstrap()?;
+        if !boot.status.success() {
+            // Still loaded after all (a slow drain): stop it again, retry once.
+            stop_system();
+            boot = bootstrap()?;
+        }
+        if !boot.status.success() {
+            let still = system_print();
+            let why = match still.as_deref().and_then(pid_from_print) {
+                Some(pid) => format!(
+                    " The old service is still loaded and running (pid {pid}); \
+                     wait a minute and run `sudo decent install --system` again."
+                ),
+                None if still.is_some() => " The old service is still loaded. \
+                     Run `sudo launchctl bootout system/com.decent-render.decent`, \
+                     then `sudo decent install --system` again."
+                    .into(),
+                None => " launchd's reason: `log show --last 5m --predicate \
+                     'process == \"launchd\"' | grep decent`."
+                    .into(),
+            };
+            anyhow::bail!(
+                "launchctl bootstrap system failed: {}.{why}",
                 String::from_utf8_lossy(&boot.stderr).trim()
             );
         }
@@ -407,6 +500,12 @@ mod imp {
     pub(super) const LAUNCHD_PATH: &str =
         "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin";
 
+    /// `ProcessType Interactive` (2026-12-11): without a ProcessType launchd
+    /// applies its default resource limits to the job and throttles its CPU
+    /// and I/O. Measured on Mac-min-1 (M2): the same 15 s KOMMERZ render took
+    /// 106-115 s as a default launchd job and 34 s as an Interactive one,
+    /// which is exactly the gap between farm jobs and the bench. A render node
+    /// is the machine's main work, so it must not be throttled.
     fn build_plist(exe: &Path, dispatch_url: &str, log_path: &Path) -> String {
         let exe_str = exe.to_string_lossy();
         let mut args = String::new();
@@ -435,6 +534,8 @@ mod imp {
     <true/>
     <key>KeepAlive</key>
     <true/>
+    <key>ProcessType</key>
+    <string>Interactive</string>
     <key>ExitTimeOut</key>
     <integer>30</integer>
     <key>StandardOutPath</key>
@@ -1415,6 +1516,11 @@ mod tests {
         );
         assert!(text.contains(&format!("<string>{}</string>", imp::LAUNCHD_PATH)));
         assert!(text.contains("<key>KeepAlive</key>") && text.contains("<key>RunAtLoad</key>"));
+        // Not throttled by macOS (2026-12-11): both the agent and the daemon.
+        assert!(
+            text.contains("<key>ProcessType</key>\n    <string>Interactive</string>"),
+            "{text}"
+        );
         assert!(text.contains("<string>--allow-real-jobs</string>"));
         // A valid plist: plutil ships with every Mac.
         let dir = std::env::temp_dir().join(format!("sysplist-{}", std::process::id()));
@@ -1467,6 +1573,25 @@ mod tests {
         let print = "system/com.decent-render.decent = {\n\tstate = running\n\tpid = 4242\n}";
         assert_eq!(imp::pid_from_print(print), Some(4242));
         assert_eq!(imp::pid_from_print("state = not running"), None);
+    }
+
+    /// Install waits for a draining service to be unloaded before loading
+    /// the new one, and gives up at the limit instead of hanging.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn wait_until_polls_until_done_or_timeout() {
+        let mut calls = 0;
+        assert!(imp::wait_until(std::time::Duration::from_secs(5), || {
+            calls += 1;
+            calls >= 3
+        }));
+        assert_eq!(calls, 3);
+        let start = std::time::Instant::now();
+        assert!(!imp::wait_until(
+            std::time::Duration::from_millis(300),
+            || false
+        ));
+        assert!(start.elapsed() >= std::time::Duration::from_millis(300));
     }
 
     /// macOS label is the identity launchctl addresses the agent by; the
