@@ -8,6 +8,12 @@ The format follows Keep a Changelog and semantic versioning.
 
 ## [Unreleased]
 
+## [0.0.20] - 2026-12-12
+
+### Fixed
+
+- `decent install --system` on a Mac that already runs the node: it now waits until launchd has unloaded the old service before loading the new one, and retries once. Before, it loaded straight away while the old node was still stopping and failed with `launchctl bootstrap system failed: Bootstrap failed: 5: Input/output error`. The service file is also set to root:wheel and checked with `plutil -lint` before it is loaded, and a failure now says what is wrong and what to run.
+
 ## [0.0.19] - 2026-12-11
 
 ### Fixed
