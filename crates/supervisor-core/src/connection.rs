@@ -1087,6 +1087,9 @@ async fn run_session(
                     available: Some(not_ready_reason.is_none()),
                     // And why, so the Macs page can say it (2026-12-09).
                     not_ready_reason,
+                    // Slots per class arrive with the light slot (0.1.0, P3).
+                    busy: None,
+                    light_available: None,
                 });
                 if sink.send(Message::Text(send(msg))).await.is_err() {
                     // PACKET 5: the socket died with a job still in flight —
@@ -1527,6 +1530,23 @@ async fn run_session(
                                         }
                                     }
                                     ServerMessage::Cancel(_) => {}
+                                    // This node advertises no light slot, so dispatch
+                                    // must not send tasks here; refuse one cleanly so
+                                    // it is requeued instead of waiting for a lease
+                                    // timeout (the light slot arrives in 0.1.0, P3).
+                                    ServerMessage::TaskAssign(task) => {
+                                        tracing::warn!(job_id = %task.job_id, task = %task.task, "refusing taskAssign: no light slot");
+                                        obs.log(LogLine::warn(format!(
+                                            "Task {} ({}) offered but refused — this node takes no model tasks",
+                                            task.job_id, task.task
+                                        )));
+                                        let _ = worker_tx.send(WorkerMessage::JobRejected(JobRejectedMessage {
+                                            tenant: task.tenant.clone(),
+                                            job_id: task.job_id.clone(),
+                                            attempt: task.attempt,
+                                            reason: RejectReason::NotAccepting,
+                                        }));
+                                    }
                                     ServerMessage::Ping(p) => {
                                         if let Some(available) = p.available {
                                             if obs.dashboard_paused() == available {
@@ -1985,6 +2005,12 @@ fn log_server_message(msg: &ServerMessage, allow_real_jobs: bool) {
         }
         ServerMessage::Ping(_) => tracing::debug!("← ping"),
         ServerMessage::Cancel(c) => tracing::info!(job_id = %c.job_id, "← cancel"),
+        ServerMessage::TaskAssign(t) => tracing::info!(
+            job_id = %t.job_id,
+            task = %t.task,
+            items = t.items.len(),
+            "← taskAssign"
+        ),
         ServerMessage::UpdateAvailable(u) => tracing::info!(
             supervisor = %u.supervisor_version,
             payload = %u.payload_version,

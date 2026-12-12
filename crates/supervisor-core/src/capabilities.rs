@@ -18,6 +18,10 @@ pub fn detect_capabilities() -> Capabilities {
         max_concurrent_jobs: Some(max_concurrent_jobs()),
         os: Some(std::env::consts::OS.to_string()),
         arch: Some(std::env::consts::ARCH.to_string()),
+        // Slots per class and the compute probe arrive with the light slot
+        // (0.1.0, P3); until then the node registers as before.
+        slots: None,
+        gpu_compute: None,
     }
 }
 

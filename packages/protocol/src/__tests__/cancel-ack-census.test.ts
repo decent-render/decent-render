@@ -35,7 +35,8 @@ function workerFrameTypes(): string[] {
 }
 
 describe('cancel-ack census (F4: the frame)', () => {
-	it('the worker→server census is exactly the eight known frame types', () => {
+	it('the worker→server census is exactly the nine known frame types', () => {
+		// 0.1.0 adds taskComplete (the result of a model task, taskAssign).
 		// Exact-set, not contains: a frame type added OR removed must trip
 		// this census, so every future wire change rewrites this list
 		// deliberately.
@@ -48,6 +49,7 @@ describe('cancel-ack census (F4: the frame)', () => {
 			'jobProgress',
 			'jobRejected',
 			'register',
+			'taskComplete',
 		]);
 	});
 

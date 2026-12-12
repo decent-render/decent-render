@@ -63,6 +63,50 @@ pub(crate) fn positive_attempt<'de, D: Deserializer<'de>>(
     }
 }
 
+/// Bounds shared with TS (`packages/protocol/src/limits.ts`), so both sides
+/// refuse the same frames.
+pub const MAX_SLOTS: u32 = 16;
+pub const MAX_BUSY: u32 = 1000;
+pub const MAX_TASK_ITEMS: u64 = 200;
+pub const MAX_URL_LENGTH: usize = 4096;
+pub const MAX_ID_LENGTH: usize = 128;
+/// The largest integer a JavaScript number holds exactly (TS `z.int()`).
+pub const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+/// An optional field that is absent (via `default`) or a value: `null` is
+/// refused, as zod refuses it.
+pub(crate) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+/// `attempt` on the 0.1.0 frames: absent, or a positive integer (null and 0
+/// refused, as in TS).
+pub(crate) fn present_positive_attempt<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<u32>, D::Error> {
+    positive_attempt(d).map(Some)
+}
+
+/// String length as JavaScript counts it (UTF-16 code units), so a length
+/// bound means the same on both sides.
+pub(crate) fn js_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// Item ids and output names: lowercase, start with a letter or digit, then
+/// `a-z 0-9 . _ -`, 1 to 64 characters. Never `.` or `..`, and two names
+/// never collide on a case-insensitive disk.
+pub(crate) fn is_plain_name(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    (1..=64).contains(&s.len())
+        && matches!(bytes.next(), Some(b) if b.is_ascii_lowercase() || b.is_ascii_digit())
+        && bytes.all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+}
+
 /// A non-empty key. An empty string cannot be compared against the
 /// assignment's output_key in any meaningful way.
 /// Mirrors `z.string().min(1)` in runner-stdout-schema.ts.
@@ -114,6 +158,86 @@ pub struct Capabilities {
     /// box once the platform matrix lands. Nothing consumes it for routing yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arch: Option<String>,
+    /// How many jobs of each class this node runs at once (0.1.0). Absent
+    /// (older nodes) = `{render: max_concurrent_jobs or 1, light: 0}`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub slots: Option<Slots>,
+    /// Graphics compute model tasks can use (0.1.0), probed, not assumed.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub gpu_compute: Option<GpuCompute>,
+}
+
+/// Job slots per class (0.1.0): at most `render` renders (`jobAssign`) and
+/// at most `light` model tasks (`taskAssign`) at once; the classes never
+/// borrow each other's slots. At least one slot in all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "SlotCounts")]
+pub struct Slots {
+    pub render: u32,
+    pub light: u32,
+}
+
+/// Slot counts per class: the shape of `heartbeat.busy` (zero in both is
+/// normal; at most 1000 each) and the unchecked input of [`Slots`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(try_from = "RawSlotCounts")]
+pub struct SlotCounts {
+    pub render: u32,
+    pub light: u32,
+}
+
+#[derive(Deserialize)]
+struct RawSlotCounts {
+    render: u32,
+    light: u32,
+}
+
+impl TryFrom<RawSlotCounts> for SlotCounts {
+    type Error = &'static str;
+    fn try_from(c: RawSlotCounts) -> Result<Self, Self::Error> {
+        if c.render > MAX_BUSY || c.light > MAX_BUSY {
+            return Err("slot counts are at most 1000");
+        }
+        Ok(Self {
+            render: c.render,
+            light: c.light,
+        })
+    }
+}
+
+impl TryFrom<SlotCounts> for Slots {
+    type Error = &'static str;
+    fn try_from(c: SlotCounts) -> Result<Self, Self::Error> {
+        if c.render > MAX_SLOTS || c.light > MAX_SLOTS {
+            return Err("at most 16 slots per class");
+        }
+        if c.render + c.light == 0 {
+            return Err("a node takes at least one job class (slots must sum to at least 1)");
+        }
+        Ok(Self {
+            render: c.render,
+            light: c.light,
+        })
+    }
+}
+
+/// `capabilities.gpuCompute`. Closed set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GpuCompute {
+    /// Apple Metal (Apple silicon).
+    Mps,
+    /// NVIDIA CUDA.
+    Cuda,
+    None,
 }
 
 /// First message after connect — the worker introduces itself.
@@ -191,6 +315,28 @@ pub struct HeartbeatMessage {
         deserialize_with = "present_not_ready_reason"
     )]
     pub not_ready_reason: Option<NotReadyReason>,
+    /// Busy slots per class (0.1.0). Optional; older nodes send only
+    /// `current_job_count`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub busy: Option<SlotCounts>,
+    /// Whether the node takes LIGHT tasks right now (0.1.0). `available`
+    /// keeps its meaning for renders; a Mac whose Chrome cannot start can
+    /// still run model tasks. Absent = no light slot. Present means a
+    /// boolean (null is refused, as in TS).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_bool"
+    )]
+    pub light_available: Option<bool>,
+}
+
+fn present_bool<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(d).map(Some)
 }
 
 /// `heartbeat.notReadyReason`. Closed set; an unknown value (or null) is a
@@ -250,6 +396,14 @@ pub struct JobProgressMessage {
     /// optional.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frames_so_far: Option<u64>,
+    /// For a task job (0.1.0): items finished so far. Raw count, optional,
+    /// at most 200.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "items_count"
+    )]
+    pub items_so_far: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -344,6 +498,136 @@ pub struct JobRejectedMessage {
     pub reason: RejectReason,
 }
 
+/// One item's result in [`TaskCompleteMessage`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskItemResult {
+    #[serde(deserialize_with = "plain_name")]
+    pub id: String,
+    pub ok: bool,
+    /// Short reason when `ok` is false (at most 500 characters).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "short_error"
+    )]
+    pub error: Option<String>,
+}
+
+fn short_error<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let v = String::deserialize(d)?;
+    if js_len(&v) > 500 {
+        return Err(DeError::custom("error is at most 500 characters"));
+    }
+    Ok(Some(v))
+}
+
+/// An item count: absent, or 0 to 200.
+fn items_count<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    let v = u64::deserialize(d)?;
+    if v > MAX_TASK_ITEMS {
+        return Err(DeError::custom("at most 200 items"));
+    }
+    Ok(Some(v))
+}
+
+fn bounded_id<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let v = String::deserialize(d)?;
+    if js_len(&v) > MAX_ID_LENGTH {
+        return Err(DeError::custom("at most 128 characters"));
+    }
+    Ok(v)
+}
+
+fn bounded_url<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let v = String::deserialize(d)?;
+    if js_len(&v) > MAX_URL_LENGTH {
+        return Err(DeError::custom("URLs are at most 4096 characters"));
+    }
+    Ok(v)
+}
+
+fn safe_integer<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    let v = u64::deserialize(d)?;
+    if v > MAX_SAFE_INTEGER {
+        return Err(DeError::custom(
+            "larger than a JavaScript number holds exactly",
+        ));
+    }
+    Ok(v)
+}
+
+fn plain_name<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let v = String::deserialize(d)?;
+    if !is_plain_name(&v) {
+        return Err(DeError::custom(format!(
+            "{v:?} is not a plain lowercase name"
+        )));
+    }
+    Ok(v)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskMetrics {
+    /// Wall-clock time of the whole task on the node, milliseconds.
+    #[serde(deserialize_with = "safe_integer")]
+    pub wall_ms: u64,
+    /// Items that finished with `ok: true` (at most 200).
+    #[serde(deserialize_with = "item_total")]
+    pub items_done: u64,
+}
+
+fn item_total<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    let v = u64::deserialize(d)?;
+    if v > MAX_TASK_ITEMS {
+        return Err(DeError::custom("at most 200 items"));
+    }
+    Ok(v)
+}
+
+/// A task job finished (0.1.0): one entry per item, `ok: false` items carry
+/// a short error and uploaded nothing. Additive frame type.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", try_from = "TaskCompleteUnchecked")]
+pub struct TaskCompleteMessage {
+    pub tenant: String,
+    pub job_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    pub items: Vec<TaskItemResult>,
+    pub metrics: TaskMetrics,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskCompleteUnchecked {
+    #[serde(deserialize_with = "bounded_id")]
+    tenant: String,
+    #[serde(deserialize_with = "bounded_id")]
+    job_id: String,
+    #[serde(default, deserialize_with = "present_positive_attempt")]
+    attempt: Option<u32>,
+    items: Vec<TaskItemResult>,
+    metrics: TaskMetrics,
+}
+
+impl TryFrom<TaskCompleteUnchecked> for TaskCompleteMessage {
+    type Error = &'static str;
+    fn try_from(u: TaskCompleteUnchecked) -> Result<Self, Self::Error> {
+        if u.items.is_empty() || u.items.len() as u64 > MAX_TASK_ITEMS {
+            return Err("taskComplete carries 1 to 200 items");
+        }
+        Ok(Self {
+            tenant: u.tenant,
+            job_id: u.job_id,
+            attempt: u.attempt,
+            items: u.items,
+            metrics: u.metrics,
+        })
+    }
+}
+
 /// All worker → server messages, discriminated by the `type` field.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -356,6 +640,7 @@ pub enum WorkerMessage {
     JobFailed(JobFailedMessage),
     JobRejected(JobRejectedMessage),
     JobCanceledAck(JobCanceledAckMessage),
+    TaskComplete(TaskCompleteMessage),
 }
 
 // ── Server → worker ─────────────────────────────────────────────────────────
@@ -536,10 +821,14 @@ pub fn redact_frame_for_log(text: &str) -> String {
         redact_delivery_keys(&mut value);
         return value.to_string();
     }
-    let cut = [text.find("\"delivery\""), text.find("\\u")]
-        .into_iter()
-        .flatten()
-        .min();
+    let cut = [
+        text.find("\"delivery\""),
+        text.find("\\u"),
+        text.find("Url"),
+    ]
+    .into_iter()
+    .flatten()
+    .min();
     match cut {
         Some(at) => format!("{}<redacted>", &text[..at]),
         None => text.to_string(),
@@ -551,7 +840,7 @@ fn redact_delivery_keys(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(obj) => {
             for (key, child) in obj.iter_mut() {
-                if key == "delivery" {
+                if key == "delivery" || key.ends_with("Url") || key.ends_with("Urls") {
                     *child = serde_json::Value::String("<redacted>".into());
                 } else {
                     redact_delivery_keys(child);
@@ -646,6 +935,195 @@ impl<'de> Deserialize<'de> for JobAssignMessage {
     }
 }
 
+/// A pinned, content-addressed download: sha256 (64 lowercase hex) plus a
+/// presigned GET.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", try_from = "PinnedArtifactUnchecked")]
+pub struct PinnedArtifact {
+    pub sha256: String,
+    pub get_url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PinnedArtifactUnchecked {
+    sha256: String,
+    #[serde(deserialize_with = "bounded_url")]
+    get_url: String,
+}
+
+impl TryFrom<PinnedArtifactUnchecked> for PinnedArtifact {
+    type Error = &'static str;
+    fn try_from(u: PinnedArtifactUnchecked) -> Result<Self, Self::Error> {
+        if !is_sha256_hex(&u.sha256) {
+            return Err("sha256 must be 64 lowercase hex characters");
+        }
+        Ok(Self {
+            sha256: u.sha256,
+            get_url: u.get_url,
+        })
+    }
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// `taskAssign.slot`: tasks run in the light slot only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskSlot {
+    Light,
+}
+
+/// One input of a task: a presigned GET into the tenant's storage and the
+/// presigned PUTs its named outputs go to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskItem {
+    pub id: String,
+    #[serde(deserialize_with = "bounded_url")]
+    pub input_get_url: String,
+    pub output_put_urls: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskBudget {
+    pub memory_mb: u32,
+    pub max_seconds: u32,
+}
+
+/// TASK ASSIGNMENT (0.1.0): a model task (for example a depth map for every
+/// photo of one listing), not a render. Same privacy rule as `jobAssign`:
+/// inputs come through presigned GETs into the tenant's storage, outputs go
+/// up through presigned PUTs into the tenant's storage, and the working
+/// folder is purged after the job. The node is task-agnostic: it runs the
+/// pinned runner package and hands it this frame on stdin. Mirrors
+/// `TaskAssignMessageSchema`; the same checks run on both sides.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", try_from = "TaskAssignUnchecked")]
+pub struct TaskAssignMessage {
+    pub tenant: String,
+    pub job_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    pub task: String,
+    pub slot: TaskSlot,
+    pub payload: PinnedArtifact,
+    pub weights: Vec<PinnedArtifact>,
+    pub items: Vec<TaskItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<std::collections::BTreeMap<String, String>>,
+    pub budget: TaskBudget,
+    pub purge_after: PurgeAfter,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskAssignUnchecked {
+    #[serde(deserialize_with = "bounded_id")]
+    tenant: String,
+    #[serde(deserialize_with = "bounded_id")]
+    job_id: String,
+    #[serde(default, deserialize_with = "present_positive_attempt")]
+    attempt: Option<u32>,
+    task: String,
+    slot: TaskSlot,
+    payload: PinnedArtifact,
+    weights: Vec<PinnedArtifact>,
+    items: Vec<TaskItem>,
+    #[serde(default, deserialize_with = "present")]
+    params: Option<std::collections::BTreeMap<String, String>>,
+    budget: TaskBudget,
+    purge_after: PurgeAfter,
+}
+
+/// `name@version`: lowercase letters, digits, `.` and `-`, then `@` and digits.
+fn is_task_name(s: &str) -> bool {
+    let Some((name, version)) = s.rsplit_once('@') else {
+        return false;
+    };
+    let mut chars = name.bytes();
+    matches!(chars.next(), Some(b) if b.is_ascii_lowercase() || b.is_ascii_digit())
+        && chars.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+        && !version.is_empty()
+        && version.bytes().all(|b| b.is_ascii_digit())
+}
+
+impl TryFrom<TaskAssignUnchecked> for TaskAssignMessage {
+    type Error = String;
+    fn try_from(u: TaskAssignUnchecked) -> Result<Self, Self::Error> {
+        if js_len(&u.task) > MAX_ID_LENGTH || !is_task_name(&u.task) {
+            return Err(format!("task {:?} is not name@version", u.task));
+        }
+        if u.weights.len() > 8 {
+            return Err("at most 8 weights artifacts".into());
+        }
+        if u.items.is_empty() || u.items.len() > 200 {
+            return Err("a task job carries 1 to 200 items".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for item in &u.items {
+            if !is_plain_name(&item.id) {
+                return Err(format!("item id {:?} is not allowed", item.id));
+            }
+            if !seen.insert(item.id.as_str()) {
+                return Err("item ids must be unique within a task".into());
+            }
+            if item.output_put_urls.is_empty() || item.output_put_urls.len() > 8 {
+                return Err(format!("item {} has 1 to 8 outputs", item.id));
+            }
+            if let Some(bad) = item.output_put_urls.keys().find(|k| !is_plain_name(k)) {
+                return Err(format!("output name {bad:?} is not a plain file name"));
+            }
+            if item
+                .output_put_urls
+                .values()
+                .any(|url| js_len(url) > MAX_URL_LENGTH)
+            {
+                return Err("URLs are at most 4096 characters".into());
+            }
+        }
+        if let Some(params) = &u.params {
+            if params.len() > 32 {
+                return Err("at most 32 params".into());
+            }
+            let word = |k: &str| {
+                (1..=64).contains(&k.len())
+                    && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            };
+            if params.iter().any(|(k, v)| !word(k) || js_len(v) > 1024) {
+                return Err(
+                    "params: keys are words of 1 to 64 characters, values at most 1024".into(),
+                );
+            }
+        }
+        if u.budget.memory_mb == 0
+            || u.budget.max_seconds == 0
+            || u.budget.memory_mb > 1_048_576
+            || u.budget.max_seconds > 86_400
+        {
+            return Err("the budget is 1 to 1048576 MB and 1 to 86400 seconds".into());
+        }
+        Ok(Self {
+            tenant: u.tenant,
+            job_id: u.job_id,
+            attempt: u.attempt,
+            task: u.task,
+            slot: u.slot,
+            payload: u.payload,
+            weights: u.weights,
+            items: u.items,
+            params: u.params,
+            budget: u.budget,
+            purge_after: u.purge_after,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CancelMessage {
@@ -682,6 +1160,7 @@ pub enum ServerMessage {
     /// Boxed because it dwarfs every other variant — an unboxed jobAssign makes
     /// each `ServerMessage`, including a two-field ping, cost its full size.
     JobAssign(Box<JobAssignMessage>),
+    TaskAssign(Box<TaskAssignMessage>),
     Cancel(CancelMessage),
     Ping(PingMessage),
     UpdateAvailable(UpdateAvailableMessage),
@@ -724,6 +1203,22 @@ mod tests {
     /// test fails, you changed the wire in a way that breaks old nodes;
     /// either revert to an additive shape or make the fleet-orphaning an
     /// explicit, human-gated decision instead of editing the test.
+    /// 0.1.0 review: presigned links are credentials; a frame logged because
+    /// it did not parse must not carry them (taskAssign has up to 200 items
+    /// with an input GET and output PUTs each).
+    #[test]
+    fn redaction_hides_every_url_field() {
+        let frame = r#"{"type":"taskAssign","jobId":"j","payload":{"sha256":"aa","getUrl":"https://r2/p?sig=SECRET1"},"items":[{"id":"a","inputGetUrl":"https://t/in?sig=SECRET2","outputPutUrls":{"depth.png":"https://t/out?sig=SECRET3"}}],"bundleGetUrl":"https://r2/b?sig=SECRET4","assetGetUrls":["https://r2/a?sig=SECRET5"]}"#;
+        let redacted = redact_frame_for_log(frame);
+        assert!(!redacted.contains("SECRET"), "{redacted}");
+        assert!(redacted.contains(r#""jobId":"j""#), "{redacted}");
+        // Not JSON: cut at the first URL-ish key.
+        let cut = redact_frame_for_log(
+            r#"{"jobId":"j","items":[{"inputGetUrl":"https://t/in?sig=SECRET"#,
+        );
+        assert!(!cut.contains("SECRET"), "{cut}");
+    }
+
     /// driffs SDK-A2: the per-attempt delivery round-trips (the runner gets it
     /// on stdin) and the redaction helper never returns a grant value.
     #[test]
@@ -794,6 +1289,8 @@ mod tests {
                 current_job_count: 0,
                 available: None,
                 not_ready_reason: None,
+                busy: None,
+                light_available: None,
             })
         );
     }

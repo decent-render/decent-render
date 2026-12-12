@@ -4,6 +4,47 @@ Notable changes to `@decent-render/protocol`. The package is versioned
 independently of the wire `PROTOCOL_VERSION` (which stays **2**); the wire format
 itself is governed by `fixtures/v2.json` (the shared Rust⇄TS contract).
 
+## [Unreleased] — 0.3.0
+
+- **Model tasks beside renders (decent 0.1.0)** — additive, no
+  `PROTOCOL_VERSION` change (stays 2):
+  - `register.capabilities.slots` `{render, light}`: how many renders and how
+    many small model tasks a node runs at once (sum at least 1);
+    `register.capabilities.gpuCompute` `mps` | `cuda` | `none`. Both optional;
+    a node without `slots` never receives a task.
+  - `heartbeat.busy` `{render, light}`: busy slots per class. Optional.
+  - `jobProgress.itemsSoFar`: items finished in a task job. Optional.
+  - New server frame `taskAssign`: a named task (`name@version`) in the light
+    slot, pinned runner package and weights (`sha256` + presigned GET), 1 to
+    200 items (unique ids; one input GET and named output PUTs each, plain
+    file names only), string params, a memory and time budget, `purgeAfter`.
+  - New worker frame `taskComplete`: per-item `ok` and short `error`,
+    `wallMs` and `itemsDone`.
+  - `heartbeat.lightAvailable`: whether the node takes light tasks right now.
+    `available` keeps its meaning for renders, so a Mac whose Chrome cannot
+    start (nobody logged in) can still run model tasks. Absent = no light
+    slot; null refused.
+  - **Task runner contract v1** (`TaskRunnerEventSchema`,
+    `TASK_RUNNER_CONTRACT_VERSION`, `fixtures/task-runner-stdout-v1.json`):
+    how the node starts a task runner (the `taskAssign` on stdin, an
+    environment allowlist) and the NDJSON events it reports (`progress`,
+    `item`, `done`, `error` with a closed `kind`). Rust mirror:
+    `supervisor-core/src/task_runner.rs`.
+  - Shared fixtures: 9 accept cases and 36 rejects for the new frames, and
+    8 accept and 13 reject cases for the task runner contract.
+  - **Bounds shared with Rust** (`limits.ts`, mirrored in `protocol.rs`), so
+    both sides refuse the same frames (an independent review found 10
+    divergences before this): slots at most 16 per class, busy counts at
+    most 1000, at most 200 items, URLs at most 4096 and ids at most 128
+    characters, 1 to 8 outputs per item, at most 32 params (word keys,
+    values up to 1024), memory budget at most 1048576 MB, time budget at
+    most one day, attempts 1-based. Every new optional field is absent or a
+    value, never null. Item ids and output names are plain lowercase names
+    (never `.` or `..`, no case collisions). Text lengths count UTF-16 units
+    on both sides.
+  - The node redacts every `*Url` and `*Urls` field when it logs a frame it
+    could not parse (presigned links are credentials).
+
 ## [0.2.2] — 2026-12-09
 
 - **Why a node takes no jobs, and crash restarts (2026-12-09)** — two

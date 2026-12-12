@@ -107,6 +107,8 @@ fn test_register() -> RegisterMessage {
             max_concurrent_jobs: None,
             os: None,
             arch: None,
+            slots: None,
+            gpu_compute: None,
         },
         last_offline_reason: None,
         restarted_after_crash_at: None,

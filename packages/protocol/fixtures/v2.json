@@ -405,6 +405,228 @@
         "available": false,
         "notReadyReason": "checking"
       }
+    },
+    {
+      "name": "register (slots and gpuCompute: a render and a light task side by side, 0.1.0)",
+      "direction": "worker",
+      "wire": {
+        "type": "register",
+        "tenant": "driffs",
+        "protocolVersion": 2,
+        "operator": null,
+        "platform": "company",
+        "chip": "Apple M4 Max (darwin)",
+        "ramGb": 64,
+        "supervisorVersion": "rust-0.1.0",
+        "payloadVersion": "none",
+        "capabilities": {
+          "gpu": true,
+          "maxConcurrentJobs": 1,
+          "os": "macos",
+          "arch": "aarch64",
+          "slots": {
+            "render": 1,
+            "light": 1
+          },
+          "gpuCompute": "mps"
+        }
+      }
+    },
+    {
+      "name": "register (light-only node: slots render 0, 0.1.0)",
+      "direction": "worker",
+      "wire": {
+        "type": "register",
+        "tenant": "driffs",
+        "protocolVersion": 2,
+        "operator": null,
+        "platform": "company",
+        "chip": "Apple M4 Max (darwin)",
+        "ramGb": 64,
+        "supervisorVersion": "rust-0.1.0",
+        "payloadVersion": "none",
+        "capabilities": {
+          "gpu": true,
+          "maxConcurrentJobs": 1,
+          "os": "macos",
+          "arch": "aarch64",
+          "slots": {
+            "render": 0,
+            "light": 1
+          },
+          "gpuCompute": "mps"
+        }
+      }
+    },
+    {
+      "name": "heartbeat (busy slots per class, 0.1.0)",
+      "direction": "worker",
+      "wire": {
+        "type": "heartbeat",
+        "tenant": "driffs",
+        "currentJobCount": 2,
+        "available": true,
+        "busy": {
+          "render": 1,
+          "light": 1
+        }
+      }
+    },
+    {
+      "name": "jobProgress (task: itemsSoFar, 0.1.0)",
+      "direction": "worker",
+      "wire": {
+        "type": "jobProgress",
+        "tenant": "kommerz",
+        "jobId": "job-task-1",
+        "attempt": 1,
+        "progress": 0.5,
+        "elapsedMs": 2400,
+        "itemsSoFar": 1
+      }
+    },
+    {
+      "name": "taskAssign (depth for two photos, weights pinned, 0.1.0)",
+      "direction": "server",
+      "wire": {
+        "type": "taskAssign",
+        "tenant": "kommerz",
+        "jobId": "job-task-1",
+        "attempt": 1,
+        "task": "depth-moge2-small@1",
+        "slot": "light",
+        "payload": {
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "getUrl": "https://r2.example/render-payloads/aaa?sig=x"
+        },
+        "weights": [
+          {
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "getUrl": "https://r2.example/task-weights/bbb?sig=x"
+          }
+        ],
+        "items": [
+          {
+            "id": "photo-01",
+            "inputGetUrl": "https://tenant.example/in/01.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/01-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/01-meta.json?sig=x"
+            }
+          },
+          {
+            "id": "photo-02",
+            "inputGetUrl": "https://tenant.example/in/02.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/02-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/02-meta.json?sig=x"
+            }
+          }
+        ],
+        "params": {
+          "maxSide": "1152"
+        },
+        "budget": {
+          "memoryMb": 1500,
+          "maxSeconds": 600
+        },
+        "purgeAfter": true
+      }
+    },
+    {
+      "name": "taskAssign (no weights, no params, attempt ABSENT, 0.1.0)",
+      "direction": "server",
+      "wire": {
+        "type": "taskAssign",
+        "tenant": "kommerz",
+        "jobId": "job-task-1",
+        "task": "depth-moge2-small@1",
+        "slot": "light",
+        "payload": {
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "getUrl": "https://r2.example/render-payloads/aaa?sig=x"
+        },
+        "weights": [],
+        "items": [
+          {
+            "id": "photo-01",
+            "inputGetUrl": "https://tenant.example/in/01.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/01-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/01-meta.json?sig=x"
+            }
+          }
+        ],
+        "budget": {
+          "memoryMb": 1500,
+          "maxSeconds": 600
+        },
+        "purgeAfter": true
+      }
+    },
+    {
+      "name": "taskComplete (all items ok, 0.1.0)",
+      "direction": "worker",
+      "wire": {
+        "type": "taskComplete",
+        "tenant": "kommerz",
+        "jobId": "job-task-1",
+        "attempt": 1,
+        "items": [
+          {
+            "id": "photo-01",
+            "ok": true
+          },
+          {
+            "id": "photo-02",
+            "ok": true
+          }
+        ],
+        "metrics": {
+          "wallMs": 3100,
+          "itemsDone": 2
+        }
+      }
+    },
+    {
+      "name": "taskComplete (one item failed, attempt ABSENT, 0.1.0)",
+      "direction": "worker",
+      "wire": {
+        "type": "taskComplete",
+        "tenant": "kommerz",
+        "jobId": "job-task-1",
+        "items": [
+          {
+            "id": "photo-01",
+            "ok": true
+          },
+          {
+            "id": "photo-02",
+            "ok": false,
+            "error": "input is not an image"
+          }
+        ],
+        "metrics": {
+          "wallMs": 2900,
+          "itemsDone": 1
+        }
+      }
+    },
+    {
+      "name": "heartbeat (Chrome cannot start, light tasks still taken: lightAvailable, 0.1.0)",
+      "direction": "worker",
+      "wire": {
+        "type": "heartbeat",
+        "tenant": "driffs",
+        "currentJobCount": 1,
+        "available": false,
+        "notReadyReason": "nobody-logged-in",
+        "busy": {
+          "render": 0,
+          "light": 1
+        },
+        "lightAvailable": true
+      }
     }
   ],
   "reject": [
@@ -749,6 +971,1361 @@
           "gpu": true
         },
         "restartedAfterCrashAt": 8640000000000001
+      }
+    },
+    {
+      "name": "register with slots render 0 and light 0",
+      "direction": "worker",
+      "reason": "a node that takes no job class is not a node; slots must sum to at least 1.",
+      "wire": {
+        "type": "register",
+        "tenant": "driffs",
+        "protocolVersion": 2,
+        "operator": null,
+        "platform": "company",
+        "chip": "Apple M4 Max (darwin)",
+        "ramGb": 64,
+        "supervisorVersion": "rust-0.1.0",
+        "payloadVersion": "none",
+        "capabilities": {
+          "gpu": true,
+          "maxConcurrentJobs": 1,
+          "os": "macos",
+          "arch": "aarch64",
+          "slots": {
+            "render": 0,
+            "light": 0
+          },
+          "gpuCompute": "mps"
+        }
+      }
+    },
+    {
+      "name": "register with an unknown gpuCompute (rocm)",
+      "direction": "worker",
+      "reason": "gpuCompute is a closed set (mps, cuda, none); an unknown value is a parse error on both sides.",
+      "wire": {
+        "type": "register",
+        "tenant": "driffs",
+        "protocolVersion": 2,
+        "operator": null,
+        "platform": "company",
+        "chip": "Apple M4 Max (darwin)",
+        "ramGb": 64,
+        "supervisorVersion": "rust-0.1.0",
+        "payloadVersion": "none",
+        "capabilities": {
+          "gpu": true,
+          "maxConcurrentJobs": 1,
+          "os": "macos",
+          "arch": "aarch64",
+          "slots": {
+            "render": 1,
+            "light": 1
+          },
+          "gpuCompute": "rocm"
+        }
+      }
+    },
+    {
+      "name": "taskAssign with duplicate item ids",
+      "direction": "server",
+      "reason": "item ids key the per-item results in taskComplete; duplicates would make a result ambiguous.",
+      "wire": {
+        "type": "taskAssign",
+        "tenant": "kommerz",
+        "jobId": "job-task-1",
+        "attempt": 1,
+        "task": "depth-moge2-small@1",
+        "slot": "light",
+        "payload": {
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "getUrl": "https://r2.example/render-payloads/aaa?sig=x"
+        },
+        "weights": [
+          {
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "getUrl": "https://r2.example/task-weights/bbb?sig=x"
+          }
+        ],
+        "items": [
+          {
+            "id": "photo-01",
+            "inputGetUrl": "https://tenant.example/in/01.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/01-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/01-meta.json?sig=x"
+            }
+          },
+          {
+            "id": "photo-01",
+            "inputGetUrl": "https://tenant.example/in/01.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/01-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/01-meta.json?sig=x"
+            }
+          }
+        ],
+        "params": {
+          "maxSide": "1152"
+        },
+        "budget": {
+          "memoryMb": 1500,
+          "maxSeconds": 600
+        },
+        "purgeAfter": true
+      }
+    },
+    {
+      "name": "taskAssign with no items",
+      "direction": "server",
+      "reason": "a task job carries 1 to 200 items.",
+      "wire": {
+        "type": "taskAssign",
+        "tenant": "kommerz",
+        "jobId": "job-task-1",
+        "attempt": 1,
+        "task": "depth-moge2-small@1",
+        "slot": "light",
+        "payload": {
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "getUrl": "https://r2.example/render-payloads/aaa?sig=x"
+        },
+        "weights": [
+          {
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "getUrl": "https://r2.example/task-weights/bbb?sig=x"
+          }
+        ],
+        "items": [],
+        "params": {
+          "maxSide": "1152"
+        },
+        "budget": {
+          "memoryMb": 1500,
+          "maxSeconds": 600
+        },
+        "purgeAfter": true
+      }
+    },
+    {
+      "name": "taskAssign item without outputs",
+      "direction": "server",
+      "reason": "an item with nowhere to upload would do work that can never be delivered.",
+      "wire": {
+        "type": "taskAssign",
+        "tenant": "kommerz",
+        "jobId": "job-task-1",
+        "attempt": 1,
+        "task": "depth-moge2-small@1",
+        "slot": "light",
+        "payload": {
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "getUrl": "https://r2.example/render-payloads/aaa?sig=x"
+        },
+        "weights": [
+          {
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "getUrl": "https://r2.example/task-weights/bbb?sig=x"
+          }
+        ],
+        "items": [
+          {
+            "id": "photo-01",
+            "inputGetUrl": "https://tenant.example/in/01.jpg?sig=x",
+            "outputPutUrls": {}
+          }
+        ],
+        "params": {
+          "maxSide": "1152"
+        },
+        "budget": {
+          "memoryMb": 1500,
+          "maxSeconds": 600
+        },
+        "purgeAfter": true
+      }
+    },
+    {
+      "name": "taskAssign with a task name that is not name@version",
+      "direction": "server",
+      "reason": "task names are lowercase name@contract-version so a runner can refuse a contract it does not speak.",
+      "wire": {
+        "type": "taskAssign",
+        "tenant": "kommerz",
+        "jobId": "job-task-1",
+        "attempt": 1,
+        "task": "Depth Model",
+        "slot": "light",
+        "payload": {
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "getUrl": "https://r2.example/render-payloads/aaa?sig=x"
+        },
+        "weights": [
+          {
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "getUrl": "https://r2.example/task-weights/bbb?sig=x"
+          }
+        ],
+        "items": [
+          {
+            "id": "photo-01",
+            "inputGetUrl": "https://tenant.example/in/01.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/01-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/01-meta.json?sig=x"
+            }
+          },
+          {
+            "id": "photo-02",
+            "inputGetUrl": "https://tenant.example/in/02.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/02-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/02-meta.json?sig=x"
+            }
+          }
+        ],
+        "params": {
+          "maxSide": "1152"
+        },
+        "budget": {
+          "memoryMb": 1500,
+          "maxSeconds": 600
+        },
+        "purgeAfter": true
+      }
+    },
+    {
+      "name": "taskAssign for the render slot",
+      "direction": "server",
+      "reason": "taskAssign runs in the light slot only; renders use jobAssign.",
+      "wire": {
+        "type": "taskAssign",
+        "tenant": "kommerz",
+        "jobId": "job-task-1",
+        "attempt": 1,
+        "task": "depth-moge2-small@1",
+        "slot": "render",
+        "payload": {
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "getUrl": "https://r2.example/render-payloads/aaa?sig=x"
+        },
+        "weights": [
+          {
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "getUrl": "https://r2.example/task-weights/bbb?sig=x"
+          }
+        ],
+        "items": [
+          {
+            "id": "photo-01",
+            "inputGetUrl": "https://tenant.example/in/01.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/01-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/01-meta.json?sig=x"
+            }
+          },
+          {
+            "id": "photo-02",
+            "inputGetUrl": "https://tenant.example/in/02.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/02-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/02-meta.json?sig=x"
+            }
+          }
+        ],
+        "params": {
+          "maxSide": "1152"
+        },
+        "budget": {
+          "memoryMb": 1500,
+          "maxSeconds": 600
+        },
+        "purgeAfter": true
+      }
+    },
+    {
+      "name": "taskAssign with purgeAfter false",
+      "direction": "server",
+      "reason": "the purge rule is not optional: the node always deletes the working folder after a job.",
+      "wire": {
+        "type": "taskAssign",
+        "tenant": "kommerz",
+        "jobId": "job-task-1",
+        "attempt": 1,
+        "task": "depth-moge2-small@1",
+        "slot": "light",
+        "payload": {
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "getUrl": "https://r2.example/render-payloads/aaa?sig=x"
+        },
+        "weights": [
+          {
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "getUrl": "https://r2.example/task-weights/bbb?sig=x"
+          }
+        ],
+        "items": [
+          {
+            "id": "photo-01",
+            "inputGetUrl": "https://tenant.example/in/01.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/01-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/01-meta.json?sig=x"
+            }
+          },
+          {
+            "id": "photo-02",
+            "inputGetUrl": "https://tenant.example/in/02.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/02-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/02-meta.json?sig=x"
+            }
+          }
+        ],
+        "params": {
+          "maxSide": "1152"
+        },
+        "budget": {
+          "memoryMb": 1500,
+          "maxSeconds": 600
+        },
+        "purgeAfter": false
+      }
+    },
+    {
+      "name": "taskAssign with a payload sha256 that is not 64 hex characters",
+      "direction": "server",
+      "reason": "artifacts are content-addressed; a malformed sha256 cannot be verified.",
+      "wire": {
+        "type": "taskAssign",
+        "tenant": "kommerz",
+        "jobId": "job-task-1",
+        "attempt": 1,
+        "task": "depth-moge2-small@1",
+        "slot": "light",
+        "payload": {
+          "sha256": "not-a-sha",
+          "getUrl": "https://x"
+        },
+        "weights": [
+          {
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "getUrl": "https://r2.example/task-weights/bbb?sig=x"
+          }
+        ],
+        "items": [
+          {
+            "id": "photo-01",
+            "inputGetUrl": "https://tenant.example/in/01.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/01-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/01-meta.json?sig=x"
+            }
+          },
+          {
+            "id": "photo-02",
+            "inputGetUrl": "https://tenant.example/in/02.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/02-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/02-meta.json?sig=x"
+            }
+          }
+        ],
+        "params": {
+          "maxSide": "1152"
+        },
+        "budget": {
+          "memoryMb": 1500,
+          "maxSeconds": 600
+        },
+        "purgeAfter": true
+      }
+    },
+    {
+      "name": "taskAssign with a zero memory budget",
+      "direction": "server",
+      "reason": "the budget is a positive limit in MB and seconds.",
+      "wire": {
+        "type": "taskAssign",
+        "tenant": "kommerz",
+        "jobId": "job-task-1",
+        "attempt": 1,
+        "task": "depth-moge2-small@1",
+        "slot": "light",
+        "payload": {
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "getUrl": "https://r2.example/render-payloads/aaa?sig=x"
+        },
+        "weights": [
+          {
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "getUrl": "https://r2.example/task-weights/bbb?sig=x"
+          }
+        ],
+        "items": [
+          {
+            "id": "photo-01",
+            "inputGetUrl": "https://tenant.example/in/01.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/01-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/01-meta.json?sig=x"
+            }
+          },
+          {
+            "id": "photo-02",
+            "inputGetUrl": "https://tenant.example/in/02.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/02-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/02-meta.json?sig=x"
+            }
+          }
+        ],
+        "params": {
+          "maxSide": "1152"
+        },
+        "budget": {
+          "memoryMb": 0,
+          "maxSeconds": 600
+        },
+        "purgeAfter": true
+      }
+    },
+    {
+      "name": "taskAssign with an output name that is a path",
+      "direction": "server",
+      "reason": "output names are plain lowercase file names; a path could write outside the item's folder.",
+      "wire": {
+        "type": "taskAssign",
+        "tenant": "kommerz",
+        "jobId": "job-task-1",
+        "attempt": 1,
+        "task": "depth-moge2-small@1",
+        "slot": "light",
+        "payload": {
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "getUrl": "https://r2.example/render-payloads/aaa?sig=x"
+        },
+        "weights": [
+          {
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "getUrl": "https://r2.example/task-weights/bbb?sig=x"
+          }
+        ],
+        "items": [
+          {
+            "id": "photo-01",
+            "inputGetUrl": "https://tenant.example/in/01.jpg?sig=x",
+            "outputPutUrls": {
+              "../depth.png": "https://x"
+            }
+          }
+        ],
+        "params": {
+          "maxSide": "1152"
+        },
+        "budget": {
+          "memoryMb": 1500,
+          "maxSeconds": 600
+        },
+        "purgeAfter": true
+      }
+    },
+    {
+      "name": "heartbeat with lightAvailable null",
+      "direction": "worker",
+      "reason": "lightAvailable is absent or a boolean; null would read as 'no light slot' on one side and fail on the other.",
+      "wire": {
+        "type": "heartbeat",
+        "tenant": "driffs",
+        "currentJobCount": 0,
+        "lightAvailable": null
+      }
+    },
+    {
+      "name": "register with slots summing past u32 (render 4294967295, light 1)",
+      "direction": "worker",
+      "reason": "slots are capped at 16 each on both sides; an overflowing sum must be refused, never wrapped.",
+      "wire": {
+        "type": "register",
+        "tenant": "driffs",
+        "protocolVersion": 2,
+        "operator": null,
+        "platform": "company",
+        "chip": "Apple M4 Max (darwin)",
+        "ramGb": 64,
+        "supervisorVersion": "rust-0.1.0",
+        "payloadVersion": "none",
+        "capabilities": {
+          "gpu": true,
+          "maxConcurrentJobs": 1,
+          "os": "macos",
+          "arch": "aarch64",
+          "slots": {
+            "render": 4294967295,
+            "light": 1
+          },
+          "gpuCompute": "mps"
+        }
+      }
+    },
+    {
+      "name": "register with slots render above the cap (17)",
+      "direction": "worker",
+      "reason": "at most 16 slots per class.",
+      "wire": {
+        "type": "register",
+        "tenant": "driffs",
+        "protocolVersion": 2,
+        "operator": null,
+        "platform": "company",
+        "chip": "Apple M4 Max (darwin)",
+        "ramGb": 64,
+        "supervisorVersion": "rust-0.1.0",
+        "payloadVersion": "none",
+        "capabilities": {
+          "gpu": true,
+          "maxConcurrentJobs": 1,
+          "os": "macos",
+          "arch": "aarch64",
+          "slots": {
+            "render": 17,
+            "light": 1
+          },
+          "gpuCompute": "mps"
+        }
+      }
+    },
+    {
+      "name": "register with slots null",
+      "direction": "worker",
+      "reason": "an optional field is absent or a value; null is refused on both sides.",
+      "wire": {
+        "type": "register",
+        "tenant": "driffs",
+        "protocolVersion": 2,
+        "operator": null,
+        "platform": "company",
+        "chip": "Apple M4 Max (darwin)",
+        "ramGb": 64,
+        "supervisorVersion": "rust-0.1.0",
+        "payloadVersion": "none",
+        "capabilities": {
+          "gpu": true,
+          "maxConcurrentJobs": 1,
+          "os": "macos",
+          "arch": "aarch64",
+          "slots": null,
+          "gpuCompute": "mps"
+        }
+      }
+    },
+    {
+      "name": "register with gpuCompute null",
+      "direction": "worker",
+      "reason": "absent or one of mps, cuda, none.",
+      "wire": {
+        "type": "register",
+        "tenant": "driffs",
+        "protocolVersion": 2,
+        "operator": null,
+        "platform": "company",
+        "chip": "Apple M4 Max (darwin)",
+        "ramGb": 64,
+        "supervisorVersion": "rust-0.1.0",
+        "payloadVersion": "none",
+        "capabilities": {
+          "gpu": true,
+          "maxConcurrentJobs": 1,
+          "os": "macos",
+          "arch": "aarch64",
+          "slots": {
+            "render": 1,
+            "light": 1
+          },
+          "gpuCompute": null
+        }
+      }
+    },
+    {
+      "name": "heartbeat with busy null",
+      "direction": "worker",
+      "reason": "absent or counts.",
+      "wire": {
+        "type": "heartbeat",
+        "tenant": "driffs",
+        "currentJobCount": 2,
+        "available": true,
+        "busy": null
+      }
+    },
+    {
+      "name": "heartbeat with busy above the cap",
+      "direction": "worker",
+      "reason": "busy counts are at most 1000.",
+      "wire": {
+        "type": "heartbeat",
+        "tenant": "driffs",
+        "currentJobCount": 2,
+        "available": true,
+        "busy": {
+          "render": 1001,
+          "light": 0
+        }
+      }
+    },
+    {
+      "name": "jobProgress with itemsSoFar null",
+      "direction": "worker",
+      "reason": "absent or a count.",
+      "wire": {
+        "type": "jobProgress",
+        "tenant": "kommerz",
+        "jobId": "job-task-1",
+        "attempt": 1,
+        "progress": 0.5,
+        "elapsedMs": 2400,
+        "itemsSoFar": null
+      }
+    },
+    {
+      "name": "jobProgress with itemsSoFar above 200",
+      "direction": "worker",
+      "reason": "a task has at most 200 items.",
+      "wire": {
+        "type": "jobProgress",
+        "tenant": "kommerz",
+        "jobId": "job-task-1",
+        "attempt": 1,
+        "progress": 0.5,
+        "elapsedMs": 2400,
+        "itemsSoFar": 201
+      }
+    },
+    {
+      "name": "taskAssign with params null",
+      "direction": "server",
+      "reason": "absent or a map.",
+      "wire": {
+        "type": "taskAssign",
+        "tenant": "kommerz",
+        "jobId": "job-task-1",
+        "attempt": 1,
+        "task": "depth-moge2-small@1",
+        "slot": "light",
+        "payload": {
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "getUrl": "https://r2.example/render-payloads/aaa?sig=x"
+        },
+        "weights": [
+          {
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "getUrl": "https://r2.example/task-weights/bbb?sig=x"
+          }
+        ],
+        "items": [
+          {
+            "id": "photo-01",
+            "inputGetUrl": "https://tenant.example/in/01.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/01-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/01-meta.json?sig=x"
+            }
+          },
+          {
+            "id": "photo-02",
+            "inputGetUrl": "https://tenant.example/in/02.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/02-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/02-meta.json?sig=x"
+            }
+          }
+        ],
+        "params": null,
+        "budget": {
+          "memoryMb": 1500,
+          "maxSeconds": 600
+        },
+        "purgeAfter": true
+      }
+    },
+    {
+      "name": "taskAssign with attempt 0",
+      "direction": "server",
+      "reason": "attempts are 1-based on both sides.",
+      "wire": {
+        "type": "taskAssign",
+        "tenant": "kommerz",
+        "jobId": "job-task-1",
+        "attempt": 0,
+        "task": "depth-moge2-small@1",
+        "slot": "light",
+        "payload": {
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "getUrl": "https://r2.example/render-payloads/aaa?sig=x"
+        },
+        "weights": [
+          {
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "getUrl": "https://r2.example/task-weights/bbb?sig=x"
+          }
+        ],
+        "items": [
+          {
+            "id": "photo-01",
+            "inputGetUrl": "https://tenant.example/in/01.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/01-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/01-meta.json?sig=x"
+            }
+          },
+          {
+            "id": "photo-02",
+            "inputGetUrl": "https://tenant.example/in/02.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/02-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/02-meta.json?sig=x"
+            }
+          }
+        ],
+        "params": {
+          "maxSide": "1152"
+        },
+        "budget": {
+          "memoryMb": 1500,
+          "maxSeconds": 600
+        },
+        "purgeAfter": true
+      }
+    },
+    {
+      "name": "taskAssign with attempt null",
+      "direction": "server",
+      "reason": "absent or a positive integer.",
+      "wire": {
+        "type": "taskAssign",
+        "tenant": "kommerz",
+        "jobId": "job-task-1",
+        "attempt": null,
+        "task": "depth-moge2-small@1",
+        "slot": "light",
+        "payload": {
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "getUrl": "https://r2.example/render-payloads/aaa?sig=x"
+        },
+        "weights": [
+          {
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "getUrl": "https://r2.example/task-weights/bbb?sig=x"
+          }
+        ],
+        "items": [
+          {
+            "id": "photo-01",
+            "inputGetUrl": "https://tenant.example/in/01.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/01-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/01-meta.json?sig=x"
+            }
+          },
+          {
+            "id": "photo-02",
+            "inputGetUrl": "https://tenant.example/in/02.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/02-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/02-meta.json?sig=x"
+            }
+          }
+        ],
+        "params": {
+          "maxSide": "1152"
+        },
+        "budget": {
+          "memoryMb": 1500,
+          "maxSeconds": 600
+        },
+        "purgeAfter": true
+      }
+    },
+    {
+      "name": "taskAssign with memoryMb above u32 (4294967296)",
+      "direction": "server",
+      "reason": "memoryMb is at most 1048576; a value the node cannot hold must be refused by dispatch first.",
+      "wire": {
+        "type": "taskAssign",
+        "tenant": "kommerz",
+        "jobId": "job-task-1",
+        "attempt": 1,
+        "task": "depth-moge2-small@1",
+        "slot": "light",
+        "payload": {
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "getUrl": "https://r2.example/render-payloads/aaa?sig=x"
+        },
+        "weights": [
+          {
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "getUrl": "https://r2.example/task-weights/bbb?sig=x"
+          }
+        ],
+        "items": [
+          {
+            "id": "photo-01",
+            "inputGetUrl": "https://tenant.example/in/01.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/01-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/01-meta.json?sig=x"
+            }
+          },
+          {
+            "id": "photo-02",
+            "inputGetUrl": "https://tenant.example/in/02.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/02-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/02-meta.json?sig=x"
+            }
+          }
+        ],
+        "params": {
+          "maxSide": "1152"
+        },
+        "budget": {
+          "memoryMb": 4294967296,
+          "maxSeconds": 600
+        },
+        "purgeAfter": true
+      }
+    },
+    {
+      "name": "taskAssign with maxSeconds above one day",
+      "direction": "server",
+      "reason": "maxSeconds is at most 86400.",
+      "wire": {
+        "type": "taskAssign",
+        "tenant": "kommerz",
+        "jobId": "job-task-1",
+        "attempt": 1,
+        "task": "depth-moge2-small@1",
+        "slot": "light",
+        "payload": {
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "getUrl": "https://r2.example/render-payloads/aaa?sig=x"
+        },
+        "weights": [
+          {
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "getUrl": "https://r2.example/task-weights/bbb?sig=x"
+          }
+        ],
+        "items": [
+          {
+            "id": "photo-01",
+            "inputGetUrl": "https://tenant.example/in/01.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/01-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/01-meta.json?sig=x"
+            }
+          },
+          {
+            "id": "photo-02",
+            "inputGetUrl": "https://tenant.example/in/02.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/02-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/02-meta.json?sig=x"
+            }
+          }
+        ],
+        "params": {
+          "maxSide": "1152"
+        },
+        "budget": {
+          "memoryMb": 1500,
+          "maxSeconds": 86401
+        },
+        "purgeAfter": true
+      }
+    },
+    {
+      "name": "taskAssign with item id '..'",
+      "direction": "server",
+      "reason": "item ids start with a letter or digit; '..' could become a path.",
+      "wire": {
+        "type": "taskAssign",
+        "tenant": "kommerz",
+        "jobId": "job-task-1",
+        "attempt": 1,
+        "task": "depth-moge2-small@1",
+        "slot": "light",
+        "payload": {
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "getUrl": "https://r2.example/render-payloads/aaa?sig=x"
+        },
+        "weights": [
+          {
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "getUrl": "https://r2.example/task-weights/bbb?sig=x"
+          }
+        ],
+        "items": [
+          {
+            "id": "..",
+            "inputGetUrl": "https://tenant.example/in/01.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/01-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/01-meta.json?sig=x"
+            }
+          },
+          {
+            "id": "photo-02",
+            "inputGetUrl": "https://tenant.example/in/02.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/02-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/02-meta.json?sig=x"
+            }
+          }
+        ],
+        "params": {
+          "maxSide": "1152"
+        },
+        "budget": {
+          "memoryMb": 1500,
+          "maxSeconds": 600
+        },
+        "purgeAfter": true
+      }
+    },
+    {
+      "name": "taskAssign with an upper-case item id",
+      "direction": "server",
+      "reason": "item ids are lowercase so two ids never collide on a case-insensitive disk.",
+      "wire": {
+        "type": "taskAssign",
+        "tenant": "kommerz",
+        "jobId": "job-task-1",
+        "attempt": 1,
+        "task": "depth-moge2-small@1",
+        "slot": "light",
+        "payload": {
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "getUrl": "https://r2.example/render-payloads/aaa?sig=x"
+        },
+        "weights": [
+          {
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "getUrl": "https://r2.example/task-weights/bbb?sig=x"
+          }
+        ],
+        "items": [
+          {
+            "id": "Photo-01",
+            "inputGetUrl": "https://tenant.example/in/01.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/01-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/01-meta.json?sig=x"
+            }
+          },
+          {
+            "id": "photo-02",
+            "inputGetUrl": "https://tenant.example/in/02.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/02-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/02-meta.json?sig=x"
+            }
+          }
+        ],
+        "params": {
+          "maxSide": "1152"
+        },
+        "budget": {
+          "memoryMb": 1500,
+          "maxSeconds": 600
+        },
+        "purgeAfter": true
+      }
+    },
+    {
+      "name": "taskAssign with 9 outputs on one item",
+      "direction": "server",
+      "reason": "an item has 1 to 8 outputs.",
+      "wire": {
+        "type": "taskAssign",
+        "tenant": "kommerz",
+        "jobId": "job-task-1",
+        "attempt": 1,
+        "task": "depth-moge2-small@1",
+        "slot": "light",
+        "payload": {
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "getUrl": "https://r2.example/render-payloads/aaa?sig=x"
+        },
+        "weights": [
+          {
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "getUrl": "https://r2.example/task-weights/bbb?sig=x"
+          }
+        ],
+        "items": [
+          {
+            "id": "photo-01",
+            "inputGetUrl": "https://tenant.example/in/01.jpg?sig=x",
+            "outputPutUrls": {
+              "o0.bin": "https://x",
+              "o1.bin": "https://x",
+              "o2.bin": "https://x",
+              "o3.bin": "https://x",
+              "o4.bin": "https://x",
+              "o5.bin": "https://x",
+              "o6.bin": "https://x",
+              "o7.bin": "https://x",
+              "o8.bin": "https://x"
+            }
+          },
+          {
+            "id": "photo-02",
+            "inputGetUrl": "https://tenant.example/in/02.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/02-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/02-meta.json?sig=x"
+            }
+          }
+        ],
+        "params": {
+          "maxSide": "1152"
+        },
+        "budget": {
+          "memoryMb": 1500,
+          "maxSeconds": 600
+        },
+        "purgeAfter": true
+      }
+    },
+    {
+      "name": "taskAssign with 33 params",
+      "direction": "server",
+      "reason": "at most 32 params.",
+      "wire": {
+        "type": "taskAssign",
+        "tenant": "kommerz",
+        "jobId": "job-task-1",
+        "attempt": 1,
+        "task": "depth-moge2-small@1",
+        "slot": "light",
+        "payload": {
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "getUrl": "https://r2.example/render-payloads/aaa?sig=x"
+        },
+        "weights": [
+          {
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "getUrl": "https://r2.example/task-weights/bbb?sig=x"
+          }
+        ],
+        "items": [
+          {
+            "id": "photo-01",
+            "inputGetUrl": "https://tenant.example/in/01.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/01-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/01-meta.json?sig=x"
+            }
+          },
+          {
+            "id": "photo-02",
+            "inputGetUrl": "https://tenant.example/in/02.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/02-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/02-meta.json?sig=x"
+            }
+          }
+        ],
+        "params": {
+          "p0": "1",
+          "p1": "1",
+          "p2": "1",
+          "p3": "1",
+          "p4": "1",
+          "p5": "1",
+          "p6": "1",
+          "p7": "1",
+          "p8": "1",
+          "p9": "1",
+          "p10": "1",
+          "p11": "1",
+          "p12": "1",
+          "p13": "1",
+          "p14": "1",
+          "p15": "1",
+          "p16": "1",
+          "p17": "1",
+          "p18": "1",
+          "p19": "1",
+          "p20": "1",
+          "p21": "1",
+          "p22": "1",
+          "p23": "1",
+          "p24": "1",
+          "p25": "1",
+          "p26": "1",
+          "p27": "1",
+          "p28": "1",
+          "p29": "1",
+          "p30": "1",
+          "p31": "1",
+          "p32": "1"
+        },
+        "budget": {
+          "memoryMb": 1500,
+          "maxSeconds": 600
+        },
+        "purgeAfter": true
+      }
+    },
+    {
+      "name": "taskAssign with a param key that is not a word",
+      "direction": "server",
+      "reason": "param keys are letters, digits and underscore.",
+      "wire": {
+        "type": "taskAssign",
+        "tenant": "kommerz",
+        "jobId": "job-task-1",
+        "attempt": 1,
+        "task": "depth-moge2-small@1",
+        "slot": "light",
+        "payload": {
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "getUrl": "https://r2.example/render-payloads/aaa?sig=x"
+        },
+        "weights": [
+          {
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "getUrl": "https://r2.example/task-weights/bbb?sig=x"
+          }
+        ],
+        "items": [
+          {
+            "id": "photo-01",
+            "inputGetUrl": "https://tenant.example/in/01.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/01-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/01-meta.json?sig=x"
+            }
+          },
+          {
+            "id": "photo-02",
+            "inputGetUrl": "https://tenant.example/in/02.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/02-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/02-meta.json?sig=x"
+            }
+          }
+        ],
+        "params": {
+          "max side": "1"
+        },
+        "budget": {
+          "memoryMb": 1500,
+          "maxSeconds": 600
+        },
+        "purgeAfter": true
+      }
+    },
+    {
+      "name": "taskAssign with an input URL longer than 4096",
+      "direction": "server",
+      "reason": "URLs are at most 4096 characters.",
+      "wire": {
+        "type": "taskAssign",
+        "tenant": "kommerz",
+        "jobId": "job-task-1",
+        "attempt": 1,
+        "task": "depth-moge2-small@1",
+        "slot": "light",
+        "payload": {
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "getUrl": "https://r2.example/render-payloads/aaa?sig=x"
+        },
+        "weights": [
+          {
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "getUrl": "https://r2.example/task-weights/bbb?sig=x"
+          }
+        ],
+        "items": [
+          {
+            "id": "photo-01",
+            "inputGetUrl": "https://x/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/01-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/01-meta.json?sig=x"
+            }
+          },
+          {
+            "id": "photo-02",
+            "inputGetUrl": "https://tenant.example/in/02.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/02-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/02-meta.json?sig=x"
+            }
+          }
+        ],
+        "params": {
+          "maxSide": "1152"
+        },
+        "budget": {
+          "memoryMb": 1500,
+          "maxSeconds": 600
+        },
+        "purgeAfter": true
+      }
+    },
+    {
+      "name": "taskAssign with a jobId longer than 128",
+      "direction": "server",
+      "reason": "ids are at most 128 characters.",
+      "wire": {
+        "type": "taskAssign",
+        "tenant": "kommerz",
+        "jobId": "jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj",
+        "attempt": 1,
+        "task": "depth-moge2-small@1",
+        "slot": "light",
+        "payload": {
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "getUrl": "https://r2.example/render-payloads/aaa?sig=x"
+        },
+        "weights": [
+          {
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "getUrl": "https://r2.example/task-weights/bbb?sig=x"
+          }
+        ],
+        "items": [
+          {
+            "id": "photo-01",
+            "inputGetUrl": "https://tenant.example/in/01.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/01-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/01-meta.json?sig=x"
+            }
+          },
+          {
+            "id": "photo-02",
+            "inputGetUrl": "https://tenant.example/in/02.jpg?sig=x",
+            "outputPutUrls": {
+              "depth.png": "https://tenant.example/out/02-depth.png?sig=x",
+              "meta.json": "https://tenant.example/out/02-meta.json?sig=x"
+            }
+          }
+        ],
+        "params": {
+          "maxSide": "1152"
+        },
+        "budget": {
+          "memoryMb": 1500,
+          "maxSeconds": 600
+        },
+        "purgeAfter": true
+      }
+    },
+    {
+      "name": "taskComplete with attempt 0",
+      "direction": "worker",
+      "reason": "attempts are 1-based.",
+      "wire": {
+        "type": "taskComplete",
+        "tenant": "kommerz",
+        "jobId": "job-task-1",
+        "attempt": 0,
+        "items": [
+          {
+            "id": "photo-01",
+            "ok": true
+          },
+          {
+            "id": "photo-02",
+            "ok": true
+          }
+        ],
+        "metrics": {
+          "wallMs": 3100,
+          "itemsDone": 2
+        }
+      }
+    },
+    {
+      "name": "taskComplete with an error of 300 emoji (600 UTF-16 units)",
+      "direction": "worker",
+      "reason": "error length is counted in UTF-16 units on both sides (at most 500).",
+      "wire": {
+        "type": "taskComplete",
+        "tenant": "kommerz",
+        "jobId": "job-task-1",
+        "attempt": 1,
+        "items": [
+          {
+            "id": "photo-01",
+            "ok": false,
+            "error": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
+          },
+          {
+            "id": "photo-02",
+            "ok": true
+          }
+        ],
+        "metrics": {
+          "wallMs": 3100,
+          "itemsDone": 2
+        }
+      }
+    },
+    {
+      "name": "taskComplete with an upper-case item id",
+      "direction": "worker",
+      "reason": "item ids follow the taskAssign rule.",
+      "wire": {
+        "type": "taskComplete",
+        "tenant": "kommerz",
+        "jobId": "job-task-1",
+        "attempt": 1,
+        "items": [
+          {
+            "id": "Photo-01",
+            "ok": true
+          },
+          {
+            "id": "photo-02",
+            "ok": true
+          }
+        ],
+        "metrics": {
+          "wallMs": 3100,
+          "itemsDone": 2
+        }
+      }
+    },
+    {
+      "name": "taskComplete with itemsDone above 200",
+      "direction": "worker",
+      "reason": "a task has at most 200 items.",
+      "wire": {
+        "type": "taskComplete",
+        "tenant": "kommerz",
+        "jobId": "job-task-1",
+        "attempt": 1,
+        "items": [
+          {
+            "id": "photo-01",
+            "ok": true
+          },
+          {
+            "id": "photo-02",
+            "ok": true
+          }
+        ],
+        "metrics": {
+          "wallMs": 3100,
+          "itemsDone": 201
+        }
       }
     }
   ]
