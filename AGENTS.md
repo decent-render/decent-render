@@ -9,12 +9,17 @@ open wire contract for the Decent render network.
   observability, and the purge invariant.
 - `bins/decent/` — the primary operator CLI/TUI and launchd integration.
 - `apps/decent-app/` — maintained secondary Tauri window over the same core.
-- `packages/protocol/` — published TypeScript consumer surface and shared v2
-  fixtures.
+- `packages/protocol/` — published TypeScript wire contract and shared v2
+  fixtures (Rust mirror: `crates/supervisor-core/src/protocol.rs`).
+- `packages/client/` — the published tenant client (`@decent-render/client`):
+  bundle upload, renders, webhooks.
+- `packages/runner-core/` — the published render path every runner payload
+  builds on (`@decent-render/runner-core`).
 
 The dispatch service, tenant billing/credit ledger, and versioned render payloads
-are private components in the separate `driffs` repository. Do not copy their
-secrets, schemas, business logic, or payload source here.
+are private components in the separate `farm-web` repository
+(decent-render-farm workspace). Do not copy their secrets, schemas, business
+logic, or payload source here.
 
 ## Non-negotiable invariants
 
