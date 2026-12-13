@@ -311,8 +311,19 @@ fn idle_sleep_line(state: Option<KeepAwakeState>) -> Line<'static> {
 }
 
 fn draw_job_panel(frame: &mut Frame, area: Rect, status: &SupervisorStatus) {
-    let block = Block::default().borders(Borders::ALL).title("Current job");
-    match &status.current_job {
+    // SLOTS (0.1.0): a model task shows here when no render runs, and in
+    // the title when both run.
+    let title = match (&status.current_job, &status.current_task) {
+        (Some(_), Some(task)) => format!(
+            "Current job · model task {} {}%",
+            task.tier,
+            (task.progress.clamp(0.0, 1.0) * 100.0) as u16
+        ),
+        (None, Some(_)) => "Current model task".to_string(),
+        _ => "Current job".to_string(),
+    };
+    let block = Block::default().borders(Borders::ALL).title(title);
+    match status.current_job.as_ref().or(status.current_task.as_ref()) {
         None => {
             frame.render_widget(
                 Paragraph::new("idle — waiting for a job")

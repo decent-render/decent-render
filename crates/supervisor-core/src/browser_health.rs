@@ -60,7 +60,7 @@ pub const CHECKING_REASON: &str = "Checking that this Mac can render";
 
 /// The sentence `decent status` shows while blocked.
 pub const BLOCKED_SENTENCE: &str =
-    "Chrome can't start on this Mac, so it takes no jobs. Logging in to the Mac's desktop usually fixes it; the node checks again by itself.";
+    "Chrome can't start on this Mac, so it takes no renders (model tasks still run). Logging in to the Mac's desktop usually fixes it; the node checks again by itself.";
 
 /// How many handed-back job ids a node remembers.
 const HANDED_BACK_MEMORY: usize = 64;
@@ -92,6 +92,9 @@ struct State {
     handed_back: Vec<String>,
     /// One line about the last self-test, for status and doctor.
     last_self_test: Option<String>,
+    /// While blocked: whether a desktop session existed at the last look,
+    /// and when that was (see [`watch_session`]).
+    session: Option<(bool, Instant)>,
 }
 
 #[cfg(not(test))]
@@ -100,6 +103,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     runtime: None,
     handed_back: Vec::new(),
     last_self_test: None,
+    session: None,
 });
 
 #[cfg(not(test))]
@@ -202,6 +206,38 @@ pub fn not_ready_reason(locally_paused: bool) -> Option<crate::protocol::NotRead
     } else {
         NotReadyReason::ChromeCannotStart
     })
+}
+
+/// How often a blocked node looks for a desktop session.
+pub const SESSION_PROBE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// The 2026-12-10 logout witness: after the operator logged in, the node
+/// waited up to five minutes (its backoff) before checking Chrome again.
+/// While blocked, look for a desktop session every few seconds; the moment
+/// one appears that was not there before, the self-test is due at once.
+/// `logged_in` is only called when a look is due (it starts a process).
+pub fn watch_session(now: Instant, logged_in: impl FnOnce() -> bool) {
+    let due = with_state(|s| match (&s.blocked, s.session) {
+        (None, _) => {
+            s.session = None;
+            false
+        }
+        (Some(_), Some((_, at))) => now.duration_since(at) >= SESSION_PROBE_INTERVAL,
+        (Some(_), None) => true,
+    });
+    if !due {
+        return;
+    }
+    let present = logged_in();
+    with_state(|s| {
+        let appeared = s.session.is_some_and(|(was, _)| !was) && present;
+        s.session = Some((present, now));
+        if let Some(b) = s.blocked.as_mut() {
+            if appeared && !b.check_running {
+                b.next_check = now;
+            }
+        }
+    });
 }
 
 /// Clear the block.
@@ -350,6 +386,51 @@ mod tests {
             kind: SelfTestFailureKind::BrowserLaunch,
             message: message.to_string(),
         }
+    }
+
+    #[test]
+    fn a_login_while_blocked_makes_the_check_due_at_once() {
+        reset();
+        let t0 = Instant::now();
+        mark_blocked("Failed to launch the browser process!", t0);
+        // First look: nobody logged in. Not due (backoff is one minute).
+        watch_session(t0, || false);
+        assert!(claim_due_check(t0).is_none());
+        // Looks are rate-limited: a login inside the interval waits.
+        let mut probed = false;
+        watch_session(t0 + Duration::from_secs(1), || {
+            probed = true;
+            true
+        });
+        assert!(!probed, "no second look within the interval");
+        // Next look sees the session: the check is due now, not in minutes.
+        let t1 = t0 + SESSION_PROBE_INTERVAL;
+        watch_session(t1, || true);
+        assert!(
+            claim_due_check(t1).is_some(),
+            "due as soon as someone logged in"
+        );
+    }
+
+    #[test]
+    fn a_session_already_there_does_not_rush_the_backoff() {
+        reset();
+        let t0 = Instant::now();
+        mark_blocked("Chrome exited without opening a page", t0);
+        watch_session(t0, || true);
+        watch_session(t0 + SESSION_PROBE_INTERVAL, || true);
+        assert!(claim_due_check(t0 + SESSION_PROBE_INTERVAL).is_none());
+    }
+
+    #[test]
+    fn an_unblocked_node_never_looks() {
+        reset();
+        let mut probed = false;
+        watch_session(Instant::now(), || {
+            probed = true;
+            true
+        });
+        assert!(!probed);
     }
 
     #[test]

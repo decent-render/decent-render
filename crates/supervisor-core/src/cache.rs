@@ -124,6 +124,9 @@ fn completion_marker(kind: &str) -> &'static str {
         // a bundle dir without index.html is a torn/foreign artifact and
         // is not a valid entry — the runner would re-download it anyway.
         "bundles" => "index.html",
+        // Model tasks (0.1.0): the same markers task_job gates extraction on.
+        "task-runners" => crate::task_job::TASK_RUNNER_EXECUTABLE,
+        "task-weights" => crate::task_job::WEIGHTS_MARKER,
         _ => "",
     }
 }
@@ -213,12 +216,15 @@ pub struct SweepOutcome {
     pub evicted: usize,
 }
 
-/// The three cache roots, as (kind, dir) pairs under `root`.
-fn cache_roots(root: &Path) -> [(&'static str, PathBuf); 3] {
+/// The cache roots, as (kind, dir) pairs under `root`: render payloads,
+/// browsers, bundles, and (0.1.0) task runner and weights packages.
+fn cache_roots(root: &Path) -> [(&'static str, PathBuf); 5] {
     [
         ("payloads", root.join("payloads")),
         ("browsers", root.join("browsers")),
         ("bundles", root.join("bundles")),
+        ("task-runners", root.join("task-runners")),
+        ("task-weights", root.join("task-weights")),
     ]
 }
 

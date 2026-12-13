@@ -340,7 +340,7 @@ fn artifact_client() -> reqwest::Client {
 /// PACKET 37: production hashing moved into artifact_fetch (streaming).
 /// Retained for tests (fixture sha computation).
 #[cfg(test)]
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(64);
@@ -361,7 +361,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// `marker` is the relative path that must exist for an extracted dir to count
 /// as populated; it is what makes the cache check honest rather than a bare
 /// directory-exists test.
-async fn ensure_artifact(
+pub(crate) async fn ensure_artifact(
     kind: &str,
     sha256: &str,
     get_url: &str,
@@ -686,7 +686,7 @@ fn pid_exists(pid: u32) -> bool {
 /// workdir would make the "cap" measure some other tree). Walks with an
 /// explicit heap stack (D-9, same shape as cache/sweep) — workdir trees can
 /// be nested arbitrarily deep and recursion would overflow the stack.
-fn workdir_bytes(path: &Path) -> u64 {
+pub(crate) fn workdir_bytes(path: &Path) -> u64 {
     let mut total = 0u64;
     let mut stack = vec![path.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -764,6 +764,7 @@ fn progress_to_wire(
         progress,
         elapsed_ms,
         frames_so_far,
+        items_so_far: None,
     })
 }
 
@@ -1057,6 +1058,11 @@ async fn run_job_inner(
     // 1% of one core. A tighter interval would buy at most one interval of
     // overrun (a runaway writes hundreds of MB/s regardless); a looser one
     // widens the damage window before the node's disk fills. 2s is the knee.
+    // Silence: ONE timer, reset only when a line arrives. A timeout built
+    // inside the select restarted with every disk sample (every 2 s) and
+    // so never fired (review of 0.1.0, 2026-12-10).
+    let silence = tokio::time::sleep(SILENCE_TIMEOUT);
+    tokio::pin!(silence);
     let mut disk_sampler = tokio::time::interval(WORKDIR_SAMPLE_INTERVAL);
     disk_sampler.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -1116,15 +1122,16 @@ async fn run_job_inner(
                 tracing::info!(job_id = %assign.job_id, purged = !purged_path.exists(), "runner canceled and workdir purged");
                 return Err(anyhow!("Render canceled by dispatch"));
             }
-            line = tokio::time::timeout(SILENCE_TIMEOUT, lines.next_line()) => {
+            _ = &mut silence => {
+                terminate_child(&mut child, browser_pidfile.as_deref()).await;
+                drop(workdir);
+                tracing::warn!(job_id = %assign.job_id, purged = !purged_path.exists(), "runner silent and workdir purged");
+                return Err(anyhow!("runner silent"));
+            }
+            line = lines.next_line() => {
+                silence.as_mut().reset(tokio::time::Instant::now() + SILENCE_TIMEOUT);
                 let line = match line {
-                    Err(_) => {
-                        terminate_child(&mut child, browser_pidfile.as_deref()).await;
-                        drop(workdir);
-                        tracing::warn!(job_id = %assign.job_id, purged = !purged_path.exists(), "runner silent and workdir purged");
-                        return Err(anyhow!("runner silent"));
-                    }
-                    Ok(Err(e)) => {
+                    Err(e) => {
                         // ITEM 4: the stdout pipe failed, not the runner —
                         // the child may still be running and writing into
                         // the workdir. Kill it BEFORE `Drop` purges the
@@ -1132,8 +1139,8 @@ async fn run_job_inner(
                         terminate_child(&mut child, browser_pidfile.as_deref()).await;
                         return Err(anyhow!(e).context("runner stdout read failed"));
                     }
-                    Ok(Ok(None)) => break,
-                    Ok(Ok(Some(line))) => line,
+                    Ok(None) => break,
+                    Ok(Some(line)) => line,
                 };
                 let event: RunnerEvent = match serde_json::from_str(&line) {
                     Ok(event) => event,
@@ -1301,7 +1308,7 @@ fn is_safe_signal_target(pid: u32, me: u32) -> bool {
 ///
 /// Two-stage behaviour is preserved: TERM → `CANCEL_GRACE` (10s) → KILL,
 /// followed by the recorded-browser sweep.
-async fn terminate_child(child: &mut Child, browser_pidfile: Option<&Path>) {
+pub(crate) async fn terminate_child(child: &mut Child, browser_pidfile: Option<&Path>) {
     #[cfg(unix)]
     {
         if let Some(pid) = child.id() {
@@ -1658,7 +1665,7 @@ async fn run_self_test_inner(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Manual, against a REAL payload and Chrome:
@@ -2331,7 +2338,7 @@ env
     /// at every path. Returns the base URL. Runs on the tokio runtime the
     /// test already has; shut down by dropping the JoinHandle (the
     /// listener closes when the task is dropped).
-    async fn serve_bytes(body: Vec<u8>) -> (String, tokio::task::JoinHandle<()>) {
+    pub(crate) async fn serve_bytes(body: Vec<u8>) -> (String, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
@@ -2365,6 +2372,10 @@ env
     /// runner; the earlier 0644 default was invisible to tests that never
     /// executed the extracted file).
     fn make_payload_tarball(runner_contents: &[u8]) -> Vec<u8> {
+        artifact_tarball("decent-render-runner", runner_contents)
+    }
+
+    pub(crate) fn artifact_tarball(marker: &str, runner_contents: &[u8]) -> Vec<u8> {
         // tar with a 512-byte header + padded content + two zero blocks,
         // then gzip -9 via flate2? No extra dep: shell out to tar+gzip on
         // the test's scratch dir (unix; matches production's system tar).
@@ -2377,21 +2388,18 @@ env
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("decent-render-runner"), runner_contents).unwrap();
+        std::fs::write(dir.join(marker), runner_contents).unwrap();
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                dir.join("decent-render-runner"),
-                std::fs::Permissions::from_mode(0o755),
-            )
-            .unwrap();
+            std::fs::set_permissions(dir.join(marker), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
         }
         let out = std::process::Command::new("tar")
             .arg("-czf")
             .arg("-")
             .arg("-C")
             .arg(&dir)
-            .arg("decent-render-runner")
+            .arg(marker)
             .output()
             .expect("tar available");
         std::fs::remove_dir_all(&dir).ok();
