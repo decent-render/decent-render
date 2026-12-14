@@ -4,7 +4,7 @@ Notable changes to `@decent-render/protocol`. The package is versioned
 independently of the wire `PROTOCOL_VERSION` (which stays **2**); the wire format
 itself is governed by `fixtures/v2.json` (the shared Rust⇄TS contract).
 
-## [Unreleased] — 0.3.0
+## [0.3.0] — 2026-12-14
 
 - **Model tasks beside renders (decent 0.1.0)** — additive, no
   `PROTOCOL_VERSION` change (stays 2):
