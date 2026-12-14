@@ -8,6 +8,38 @@ The format follows Keep a Changelog and semantic versioning.
 
 ## [Unreleased]
 
+### Added
+
+- **Signed model tasks.** The supervisor checks the publisher signature before
+  accepting each task, including cached runners and weights. With no trusted
+  publisher configured, all tasks are refused. Existing renders are unchanged.
+- **Model tasks beside renders.** Eligible Macs offer a light slot for one
+  model task, such as generating depth maps, alongside the render slot.
+  Each task runs in its own folder and process group. The node limits
+  runtime, silence, disk use and memory, and purges the folder on exit.
+  Completed photos keep their results if the rest of a batch fails.
+- `DECENT_LIGHT_SLOTS=0` makes a render-only Mac, `DECENT_RENDER_SLOTS=0` a
+  model-tasks-only Mac, `DECENT_LIGHT_SLOTS=1` forces the light slot on.
+  `decent doctor` and `decent status` say what this Mac takes; status and
+  the TUI show the running model task.
+
+### Changed
+
+- **Model tasks do not need Chrome.** If either slot is ready, the Mac stays
+  awake across reconnects. Pausing locally or from the dashboard still
+  releases the hold while connected.
+- Heartbeats report busy slots and model task availability (`busy` and
+  `lightAvailable`). Older dispatches ignore both.
+
+### Fixed
+
+- Send readiness changes before handing a render back, so dispatch does
+  not keep offering a job to a Mac that cannot start Chrome.
+- Stop a silent render after two minutes. Disk checks no longer reset the
+  silence timer.
+- While Chrome is blocked, check for a desktop session every five seconds
+  and check Chrome when the operator logs in.
+
 ## [0.0.20] - 2026-12-12
 
 ### Fixed

@@ -24,7 +24,11 @@ import {spawn, spawnSync} from 'node:child_process';
 import {serve} from './serve.ts';
 
 const root = path.resolve(import.meta.dir, '..');
-const benchDir = path.join(root, '.bench');
+// DECENT_BENCH_DIR: where bundle.tar.gz and outputs live. A `bun build
+// --compile` binary has no real source folder (import.meta.dir is virtual),
+// so the compiled bench copied to a node needs it (2026-12-10, render beside
+// depth on Mac-min-1).
+const benchDir = process.env.DECENT_BENCH_DIR ?? path.join(root, '.bench');
 // --payload-root points the harness at an extracted production payload
 // (decent-render-runner + remotion-binaries/), so a tarball built by farm-web's
 // publish script can be verified before it is published.
@@ -59,6 +63,10 @@ const frames = Number(flag('frames', '150'));
 const width = Number(flag('width', '1920'));
 const height = Number(flag('height', '1080'));
 const concurrencies = flag('concurrency', '1').split(',').map(Number);
+// --props=<json>: extra input props for a tenant composition (for example a
+// splat scene: {"scene":"house_1_bd","ext":"sog","zoom":1.15}), merged over
+// the size props.
+const extraProps = JSON.parse(flag('props', '{}')) as Record<string, unknown>;
 const keepBundleCache = process.argv.includes('--keep-bundle-cache');
 // --save-chrome:  keep the downloaded Chrome after a run (one-time seed)
 // --warm-chrome:  clone the seeded Chrome into the workdir before spawning.
@@ -145,7 +153,7 @@ async function runOnce(concurrency: number): Promise<Sample> {
 	const server = serve({
 		archivePath: archive,
 		compositionId: composition,
-		inputProps: {durationInFrames: frames, width, height},
+		inputProps: {durationInFrames: frames, width, height, ...extraProps},
 		outputPath,
 	});
 	const base = `http://127.0.0.1:${server.port}`;
