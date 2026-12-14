@@ -5,8 +5,11 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ring::signature::{UnparsedPublicKey, ED25519};
 use sha2::{Digest, Sha256};
 
-// Empty until the operator approves the public release key. No unsigned mode.
-const TRUSTED_KEYS: &[[u8; 32]] = &[];
+// Raw Ed25519 publisher keys. Keep in sync with dispatch task-keys.ts.
+const TRUSTED_KEYS: &[[u8; 32]] = &[[
+    0xb2, 0x83, 0x82, 0x2b, 0x58, 0xd3, 0x5f, 0x6c, 0x7e, 0xe9, 0x4d, 0xbf, 0xbf, 0xa1, 0x7e, 0xa5,
+    0xff, 0xdf, 0x68, 0x38, 0x8d, 0xfa, 0xf7, 0x7f, 0x90, 0xb7, 0xea, 0x97, 0xd3, 0xc2, 0x44, 0x48,
+]];
 
 fn statement(task: &TaskAssignMessage, os: &str, arch: &str, gpu: GpuCompute) -> String {
     let compute = match gpu {
