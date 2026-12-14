@@ -133,11 +133,11 @@ mod tests {
             "../../../packages/protocol/fixtures/task-signature-v1.json"
         ))
         .unwrap();
-        let key: Vec<_> = v["publicKey"]
-            .as_str()
-            .unwrap()
-            .as_bytes()
-            .chunks_exact(2)
+        let (pairs, remainder) = v["publicKey"].as_str().unwrap().as_bytes().as_chunks::<2>();
+        assert!(remainder.is_empty());
+        assert_eq!(pairs.len(), 32);
+        let key: Vec<_> = pairs
+            .iter()
             .map(|b| u8::from_str_radix(std::str::from_utf8(b).unwrap(), 16).unwrap())
             .collect();
         let task = wire();

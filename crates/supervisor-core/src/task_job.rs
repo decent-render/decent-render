@@ -520,10 +520,10 @@ async fn drive(
             }
             _ = sampler.tick() => {
                 let root = workdir.to_path_buf();
-                let (footprint, pressure, disk) = tokio::task::spawn_blocking(move || {
+                let (footprint, critical, disk) = tokio::task::spawn_blocking(move || {
                     (
                         pgid.and_then(group_footprint_bytes),
-                        system_memory_pressure(),
+                        memory_pressure_is_critical(),
                         crate::runner::workdir_bytes(&root),
                     )
                 })
@@ -541,8 +541,8 @@ async fn drive(
                         )));
                     }
                 }
-                critical_samples = match pressure {
-                    Some(MemoryPressure::Critical) => critical_samples + 1,
+                critical_samples = match critical {
+                    Some(true) => critical_samples + 1,
                     _ => 0,
                 };
                 if critical_samples >= CRITICAL_PRESSURE_SAMPLES {
@@ -626,16 +626,9 @@ async fn drive(
     Ok(())
 }
 
-/// macOS memory pressure, as the kernel reports it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MemoryPressure {
-    Normal,
-    Warning,
-    Critical,
-}
-
+/// None when the kernel pressure level is unavailable.
 #[cfg(target_os = "macos")]
-fn system_memory_pressure() -> Option<MemoryPressure> {
+fn memory_pressure_is_critical() -> Option<bool> {
     let mut level: libc::c_int = 0;
     let mut size = std::mem::size_of::<libc::c_int>();
     let name = c"kern.memorystatus_vm_pressure_level";
@@ -650,18 +643,12 @@ fn system_memory_pressure() -> Option<MemoryPressure> {
             0,
         )
     };
-    if rc != 0 {
-        return None;
-    }
-    Some(match level {
-        4 => MemoryPressure::Critical,
-        2 => MemoryPressure::Warning,
-        _ => MemoryPressure::Normal,
-    })
+    const DISPATCH_MEMORYPRESSURE_CRITICAL: libc::c_int = 4;
+    (rc == 0).then_some(level == DISPATCH_MEMORYPRESSURE_CRITICAL)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn system_memory_pressure() -> Option<MemoryPressure> {
+fn memory_pressure_is_critical() -> Option<bool> {
     None
 }
 
@@ -896,7 +883,7 @@ mod tests {
         let pgid = unsafe { libc::getpgrp() } as u32;
         let bytes = group_footprint_bytes(pgid).expect("own group readable");
         assert!(bytes > 1024 * 1024, "{bytes}");
-        assert!(system_memory_pressure().is_some());
+        assert!(memory_pressure_is_critical().is_some());
     }
 
     #[test]
