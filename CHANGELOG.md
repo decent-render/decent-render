@@ -8,11 +8,13 @@ The format follows Keep a Changelog and semantic versioning.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-14
+
 ### Added
 
 - **Signed model tasks.** The supervisor checks the publisher signature before
-  accepting each task, including cached runners and weights. With no trusted
-  publisher configured, all tasks are refused. Existing renders are unchanged.
+  accepting each task, including cached runners and weights. The node rejects
+  unsigned tasks and unknown publishers. Existing renders are unchanged.
 - **Model tasks beside renders.** Eligible Macs offer a light slot for one
   model task, such as generating depth maps, alongside the render slot.
   Each task runs in its own folder and process group. The node limits
